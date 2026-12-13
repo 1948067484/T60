@@ -1,0 +1,9 @@
+*.itb
+*.bin
+*.cpio
+*.cpio.gz
+*.cpio.xz
+*.cpio.lzma
+*.tgz
+*.tar.gz
+__pycache__/

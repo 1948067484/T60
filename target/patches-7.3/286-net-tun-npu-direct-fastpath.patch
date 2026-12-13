@@ -1,0 +1,186 @@
+From: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Subject: [PATCH] net: tun: support zero-copy ndo_xdp_xmit and L4 csum metadata on IFF_TUN | IFF_NO_PI
+
+Allow point-to-point L3 IFF_TUN | IFF_NO_PI devices (used by Mihomo and
+Sing-box Fake-IP TUN stacks) to accept batched XDP frames via ndo_xdp_xmit
+and propagate hardware-verified L4 checksum validity through optional XDP
+metadata into virtio_net_hdr (VIRTIO_NET_HDR_F_DATA_VALID).
+
+Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+---
+--- a/include/uapi/linux/if_tun.h
++++ b/include/uapi/linux/if_tun.h
+@@ -108,6 +108,8 @@
+ 
+ /* Protocol info prepended to the packets (when IFF_NO_PI is not set) */
+ #define TUN_PKT_STRIP	0x0001
++/* Optional 32-bit XDP metadata magic marking L4 checksum verified by NPU */
++#define TUN_XDP_META_CSUM_VALID_MAGIC	0x5a585456U
+ struct tun_pi {
+ 	__u16  flags;
+ 	__be16 proto;
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -81,6 +81,7 @@
+ #include <net/rps.h>
+ 
+ #include <linux/uaccess.h>
++#include <linux/unaligned.h>
+ #include <linux/proc_fs.h>
+ 
+ #include "tun_vnet.h"
+@@ -969,9 +970,10 @@
+ 	tun_flow_init(tun);
+ 
+ 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+-	dev->hw_features = NETIF_F_SG | NETIF_F_FRAGLIST |
+-			   TUN_USER_FEATURES | NETIF_F_HW_VLAN_CTAG_TX |
+-			   NETIF_F_HW_VLAN_STAG_TX;
++	dev->hw_features = NETIF_F_SG | NETIF_F_FRAGLIST | TUN_USER_FEATURES;
++	if ((tun->flags & TUN_TYPE_MASK) == IFF_TAP)
++		dev->hw_features |= NETIF_F_HW_VLAN_CTAG_TX |
++				    NETIF_F_HW_VLAN_STAG_TX;
+ 	dev->hw_enc_features = dev->hw_features;
+ 	dev->features = dev->hw_features;
+ 	dev->vlan_features = dev->features &
+@@ -981,6 +983,8 @@
+ 
+ 	tun->flags = (tun->flags & ~TUN_FEATURES) |
+ 		      (ifr->ifr_flags & TUN_FEATURES);
++	if ((tun->flags & TUN_TYPE_MASK) == IFF_TUN)
++		dev->xdp_features = NETDEV_XDP_ACT_NDO_XMIT;
+ 
+ 	INIT_LIST_HEAD(&tun->disabled);
+ 	err = tun_attach(tun, tun->file, false, ifr->ifr_flags & IFF_NAPI,
+@@ -1272,6 +1276,9 @@
+ 	return 0;
+ }
+ 
++static int tun_xdp_xmit(struct net_device *dev, int n,
++			struct xdp_frame **frames, u32 flags);
++
+ static const struct net_device_ops tun_netdev_ops = {
+ 	.ndo_init		= tun_net_init,
+ 	.ndo_uninit		= tun_net_uninit,
+@@ -1282,6 +1289,7 @@
+ 	.ndo_select_queue	= tun_select_queue,
+ 	.ndo_set_rx_headroom	= tun_set_headroom,
+ 	.ndo_get_stats64	= tun_net_get_stats64,
++	.ndo_xdp_xmit		= tun_xdp_xmit,
+ 	.ndo_change_carrier	= tun_net_change_carrier,
+ };
+ 
+@@ -1306,6 +1314,11 @@
+ 		return -EINVAL;
+ 
+ 	rcu_read_lock();
++	if (unlikely((READ_ONCE(tun->flags) & TUN_TYPE_MASK) == IFF_TUN &&
++		     rcu_access_pointer(tun->xdp_prog))) {
++		rcu_read_unlock();
++		return 0;
++	}
+ 
+ resample:
+ 	numqueues = READ_ONCE(tun->numqueues);
+@@ -2117,12 +2130,50 @@
+ 				struct xdp_frame *xdp_frame,
+ 				struct iov_iter *iter)
+ {
++	u16 tun_flags = READ_ONCE(tun->flags);
+ 	int vnet_hdr_sz = 0;
++	int pi_sz = 0;
+ 	size_t size = xdp_frame->len;
++	size_t copied;
+ 	ssize_t ret;
+ 
+-	if (tun->flags & IFF_VNET_HDR) {
++	if ((tun_flags & TUN_TYPE_MASK) == IFF_TUN && !(tun_flags & IFF_NO_PI)) {
++		struct tun_pi pi = { 0, 0 };
++		size_t total;
++		u8 ver;
++
++		if (unlikely(!size))
++			return -EINVAL;
++		ver = (*(const u8 *)xdp_frame->data) >> 4;
++		if (ver == 4)
++			pi.proto = htons(ETH_P_IP);
++		else if (ver == 6)
++			pi.proto = htons(ETH_P_IPV6);
++		else
++			return -EINVAL;
++
++		if (iov_iter_count(iter) < sizeof(pi))
++			return -EINVAL;
++		total = size + sizeof(pi) +
++			((tun_flags & IFF_VNET_HDR) ?
++			 READ_ONCE(tun->vnet_hdr_sz) : 0);
++		if (iov_iter_count(iter) < total)
++			pi.flags |= TUN_PKT_STRIP;
++		if (copy_to_iter(&pi, sizeof(pi), iter) != sizeof(pi))
++			return -EFAULT;
++		pi_sz = sizeof(pi);
++	}
++
++	if (tun_flags & IFF_VNET_HDR) {
+ 		struct virtio_net_hdr gso = { 0 };
++
++		if ((tun_flags & TUN_TYPE_MASK) == IFF_TUN &&
++		    xdp_frame->metasize >= sizeof(u32) &&
++		    xdp_frame->metasize <= xdp_frame->headroom &&
++		    get_unaligned((const u32 *)(xdp_frame->data -
++						xdp_frame->metasize)) ==
++		    TUN_XDP_META_CSUM_VALID_MAGIC)
++			gso.flags = VIRTIO_NET_HDR_F_DATA_VALID;
+ 
+ 		vnet_hdr_sz = READ_ONCE(tun->vnet_hdr_sz);
+ 		ret = tun_vnet_hdr_put(vnet_hdr_sz, iter, &gso);
+@@ -2130,13 +2181,15 @@
+ 			return ret;
+ 	}
+ 
+-	ret = copy_to_iter(xdp_frame->data, size, iter) + vnet_hdr_sz;
++	copied = copy_to_iter(xdp_frame->data, size, iter);
++	if (unlikely(size && !copied))
++		return -EFAULT;
+ 
+ 	preempt_disable();
+-	dev_sw_netstats_tx_add(tun->dev, 1, ret);
++	dev_sw_netstats_tx_add(tun->dev, 1, copied);
+ 	preempt_enable();
+ 
+-	return ret;
++	return copied + vnet_hdr_sz + pi_sz;
+ }
+ 
+ /* Put packet to the user space buffer */
+@@ -2152,7 +2205,8 @@
+ 	int vnet_hdr_sz = 0;
+ 	int ret;
+ 
+-	if (skb_vlan_tag_present(skb))
++	if ((tun->flags & TUN_TYPE_MASK) == IFF_TAP &&
++	    skb_vlan_tag_present(skb))
+ 		vlan_hlen = VLAN_HLEN;
+ 
+ 	if (tun->flags & IFF_VNET_HDR)
+@@ -2428,8 +2482,8 @@
+ 	dev->ethtool_ops = &tun_ethtool_ops;
+ 	dev->needs_free_netdev = true;
+ 	dev->priv_destructor = tun_free_netdev;
+-	/* We prefer our own queue length */
+-	dev->tx_queue_len = TUN_READQ_SIZE;
++	/* Raise default ring depth for NPU 64-frame bursts across GC pauses */
++	dev->tx_queue_len = max_t(unsigned int, TUN_READQ_SIZE, 2048U);
+ }
+ 
+ /* Trivial set of netlink ops to allow deleting tun or tap
+@@ -2925,6 +2979,9 @@
+ 
+ 		WRITE_ONCE(tun->flags, (tun->flags & ~TUN_FEATURES) |
+ 				       (ifr->ifr_flags & TUN_FEATURES));
++		if ((tun->flags & TUN_TYPE_MASK) == IFF_TUN)
++			xdp_set_features_flag_locked(dev,
++				NETDEV_XDP_ACT_NDO_XMIT);
+ 
+ 		netdev_state_change(dev);
+ 	} else {

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE G7615AV5
+ *
+ * All board facts below are verified from an OEM G7615AV5 firmware dump
+ * (full.bin, OEM DTS, dmesg, cmdline, and rootfs1):
+ *
+ *  - SoC:     ZX279133 (vid=104 in cmdline / dmesg "product_vid = 104"),
+ *             dual Cortex-A53, ttyAMA0 @ 115200
+ *  - RAM:     512 MiB DDR3 (cmdline mem=512M)
+ *  - Flash:   256 MiB SPI-NAND, boot strap 0x10e10170[1:0] == 3 (from the
+ *             vendor bdinfo boot-mode property), 128 KiB eraseblock
+ *  - 2.5G:    RTL8226B @ MDIO0 PHY1. dmesg: "r8226b_phy_probe",
+ *             "xmac0 type rlt8226, xmac_phy_id[0] 1", "mdio_sel=0".
+ *             This is NOT the SG350H GPY211C@MDIO1 PHY7 design.
+ *  - 1G:      3x internal GE PHY 0xb/0xc/0xd @ MDIO0 -> SMAC1..3
+ *             (vendor mdio0 "uni-phy" list, "init done lan port 1..4")
+ *  - Upstream PON: COMBO module (XG-PON + GPON), GN28L95 BOSA.
+ *             Vendor dmesg runs both "mode_xgpon_nsyn_cfg" and
+ *             "mode_gpon_cfg_201" at boot, then commits
+ *             "pon mode UP_WAN_XGPON 512" from port_info.wan=512.
+ *             "bsp_i2c_probe 0x50 success", "vendor ZTE_XGPON1ASY",
+ *             optical EEPROM BOB_GN28L95_GPON_ZX279133_104.bin.
+ *             ZWRT's driver has both profiles and defaults to xgpon via
+ *             zte-pon-tools (/etc/config/pon); switch to GPON with
+ *             "uci set pon.main.mode=gpon && uci commit pon && zte-ponctl apply --reinit".
+ *  - FTTR downstream optical port: internal mini-OLT block of the ZX279133
+ *             ASIC, exposed by the vendor kernel as netdev "mini-olt"
+ *             (S99modules: "ifconfig mini-olt promisc; ifconfig mini-olt up";
+ *             device.xml object X_CMCC_PONInterfaceConfig shortname MINIOLT;
+ *             fttr binary refers to it as "PON1"). There is no separate
+ *             Ethernet/PHY device node for it: ZWRT's PON driver currently
+ *             implements only the ONU (upstream) side, so this DTS does not
+ *             invent a downstream port node that no driver can bind.
+ *  - Optical calibration blobs on the board: GN28L95 (upstream), UX3326,
+ *             GN25L95 and GN28L96. UX3326.ko is loaded by S99modules.
+ *  - Wi-Fi:   MT7916 (two bands, wlan0/1 + wlan4/5 in vendor dmesg)
+ *
+ * Known limitation: the FTTR downstream mini-OLT is not brought up by this
+ * build tree (no open-source driver in ZWRT). The upstream PON, 2.5G and
+ * 1G ports are fully described; the downstream optical port is left to a
+ * future mini-OLT driver. Do not add placeholder nodes with incompatible
+ * bindings to a shipping board DTS.
+ *
+ * Flash layout follows the plain "kernel + shared UBI" scheme used by
+ * F7005MV3/G7615 in ZWRT. The FIT starts at the physical start of the
+ * OEM kernel1 slot (0x1700000) so the vendor chainloader can still boot it:
+ *   0x0000000..0x0170000  u-boot/others/tags/wlan/usercfg/middle  (RO)
+ *   0x0170000..0x0270000  kernel  16 MiB  bare FIT
+ *   0x0270000..0x10000000 ubi    217 MiB linux,ubi (rootfs + rootfs_data)
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE G7615AV5";
+	compatible = "zte,g7615av5", "zte,zx279133";
+
+	reserved-memory {
+		/* cmdline patch=9ff70000: EL3 Secure Monitor / PSCI resident
+		 * region (same carveout used by ZWRT's F7005MV3 board). */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&mdio0 {
+	status = "okay";
+
+	/* RTL8226B (RTL8221B-class C45 PHY) at MDIO0 PHY1.
+	 * Vendor dmesg: "xmac0 type rlt8226, xmac_phy_id[0] 1". */
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+/* G7615AV5 has no external PHY on MDIO1; the 2.5G port reaches its PHY
+ * through MDIO0 (vendor "mdio_sel=0"). */
+&mdio1 {
+	status = "disabled";
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+/*
+ * GN28L95 laser TX power-down sits on gpio2.2 (p2-5, active-low; p2-2 is
+ * inherited via pon_ben_pins, and OEM S45BSP_power_and_driver_cap writes
+ * 0x10e2006c = 0x228a2890 for vid=104). No separate OSD pin is used.
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+};
+
+/* Boot strap is SPI-NAND (0x10e10170[1:0] == 3). Keep "active" pinctrl
+ * naming: spifc_pins shares pads with the parallel NAND controller. */
+&spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "middle";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			/* Bare FIT. U-Boot still sees this as the start of its
+			 * hardcoded 48 MiB "kernel1" range (0x1700000). */
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			/* Dynamic UBI: ubi0:rootfs (SquashFS) + ubi0:rootfs_data.
+			 * sysupgrade writes kernel + UBI volumes only. */
+			partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d900000>;
+			};
+		};
+	};
+};

@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXHN G7615 CU/CT (HW V1.3, vid=57/141, project-132SG)
+ *  - SoC:      ZTE ZXIC ZX279132 (132s Secure Boot, 4x Cortex-A53 @ 1.1 GHz)
+ *  - Memory:   512 MiB DDR (0x80000000..0xa0000000, top 16.5 MiB @ 0x9ef80000
+ *              reserved no-map for EL3 TrustZone / PSCI Secure Monitor)
+ *  - Flash:    256 MiB SPI-NAND on &spifc @ 104 MHz (Scheme A persistence:
+ *              8 MiB FIT kernel @ 0x07700000 + 128 MiB UBI @ 0x07f00000,
+ *              preserving 0x00000000..0x07700000 OEM boot/cal/kernels & BBT)
+ *  - Ethernet: 1x 2.5GbE (Realtek RTL8221B C45 @ MDIO0 PHY 1 -> XMAC1/XPCS1/Uni-SerDes Lane 1)
+ *              3x 1GbE   (Internal GE PHY 0xb..0xd @ MDIO0 -> SMAC1..3)
+ *  - Optical:  10G XG-PON / 10G-EPON GN28L95 BOSA on hardware &i2c0 (p0-7/p0-8 mux 0)
+ *  - USB:      2x USB 3.0 (&usb2 @ 0x15008000 + &usb3 @ 0x15010000)
+ *  - Crypto:   BTTL SEC + TRNG (@ 0x12000000 / 0x13000000, GIC_SPI 234..244)
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include "zx279132.dtsi"
+
+/ {
+	model = "ZTE ZXHN G7615";
+	compatible = "zte,g7615", "zte,g7615-cu", "zte,g7615-ct", "zte,zx279132";
+
+	aliases {
+		serial0 = &uart0;
+		watchdog0 = &watchdog0;
+		i2c0 = &i2c0;
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		bmu_reserved: bmu-reserved-memory {
+			size = <0x0 0x01300000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		se_hash_reserved: se-hash-reserved-memory {
+			size = <0x0 0x01000000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		idm_reserved: idm-reserved-memory {
+			size = <0x0 0x00a00000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		ipsec_reserved: buffer@8f800000 {
+			reg = <0x0 0x8f800000 0x0 0x00200000>;
+			no-map;
+		};
+
+		/* Reclaim unused OEM 32 MiB woe_ddr carveout in-place for NPU SE-DDR (0 B net RAM loss). */
+		se_ddr_reserved: buffer@91000000 {
+			reg = <0x0 0x91000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/* Protect OEM EL3 TrustZone / PSCI patch region (patch=9ef80000). */
+		secmon_reserved: buffer@9ef80000 {
+			reg = <0x0 0x9ef80000 0x0 0x01080000>;
+			no-map;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: power {
+			label = "green:power";
+			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog0 {
+	timeout-sec = <60>;
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&ipsec {
+	memory-region = <&ipsec_reserved>;
+	status = "okay";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&mdio0 {
+	status = "okay";
+
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+&nppt {
+	label = "lan1";
+	zte,direct-multi-port;
+	zte,primary-xmac = <1>;
+	zte,primary-hw-port = <6>;
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
+			<&se_ddr_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
+	phy-mode = "2500base-x";
+	phy-handle = <&rtl8221b>;
+	pcs-handle = <&xpcs1>;
+	phys = <&uni_serdes>;
+	phy-names = "serdes";
+	status = "okay";
+
+	direct_ge_ports: ge-ports {
+		compatible = "zte,zx279133-direct-ge-ports", "zte,zx279133-sg351-ge-ports";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		port@1 { reg = <1>; label = "lan2"; phy-handle = <&phy11>; phy-mode = "gmii"; };
+		port@2 { reg = <2>; label = "lan3"; phy-handle = <&phy12>; phy-mode = "gmii"; };
+		port@3 { reg = <3>; label = "lan4"; phy-handle = <&phy13>; phy-mode = "gmii"; };
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&pon_serdes {
+	status = "disabled";
+};
+
+&uni_serdes {
+	zte,serdes-lane = <1>;
+	status = "okay";
+};
+
+&xpcs0 {
+	status = "disabled";
+};
+
+&xpcs1 {
+	status = "okay";
+};
+
+&spifc {
+	spi-max-frequency = <104000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <104000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "preplugin";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "oem_kernel1";
+				reg = <0x01700000 0x03000000>;
+				read-only;
+			};
+
+			partition@4700000 {
+				label = "oem_kernel2";
+				reg = <0x04700000 0x03000000>;
+				read-only;
+			};
+
+			/*
+			 * Scheme A: Merged OEM framework (16M) + framework1 (16M) +
+			 * plugin_data (104M) = 136 MiB unverified region
+			 * (0x07700000..0x0ff00000), keeping signed OEM U-Boot,
+			 * factory calibration, both signed OEM kernel slots, and BBT
+			 * strictly untouched:
+			 *  - kernel (8 MiB   @ 0x07700000): 64-bit FIT (.itb, conf@132SG)
+			 *  - ubi    (128 MiB @ 0x07f00000): dynamic ubi0:rootfs + ubi0:rootfs_data
+			 */
+			partition@7700000 {
+				label = "kernel";
+				reg = <0x07700000 0x00800000>;
+			};
+
+			partition@7f00000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x07f00000 0x08000000>;
+			};
+
+			partition@ff00000 {
+				label = "bbt_reserved";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};

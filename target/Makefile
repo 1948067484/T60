@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+include $(TOPDIR)/rules.mk
+
+BOARD:=zte
+BOARDNAME:=ZTE SoCs
+SUBTARGETS:=zx279133 zx279131
+FEATURES:=dt gpio ramdisk cpiogz squashfs usb nand
+KERNEL_PATCHVER:=7.3
+
+DEVICE_TYPE:=basic
+
+define Target/Description
+	Build images for the ZTE ZX279133 SoC family (routers and XGPON/10G-EPON ONUs).
+endef
+
+include $(INCLUDE_DIR)/target.mk
+include $(TOPDIR)/target/linux/zte/sr1010.mk
+
+ifneq ($(DUMP),1)
+  ifneq ($(call qstrip,$(CONFIG_EXTERNAL_KERNEL_TREE))$(call qstrip,$(CONFIG_KERNEL_GIT_CLONE_URI)),)
+    $(error The ZTE target uses its Linux 7.3 patch series. Clear CONFIG_EXTERNAL_KERNEL_TREE and CONFIG_KERNEL_GIT_CLONE_URI)
+  endif
+endif
+
+KERNEL_FILE_DEPENDS += $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin
+
+define Kernel/Prepare
+	$(call Kernel/Prepare/Default)
+	$(INSTALL_DIR) $(LINUX_DIR)/firmware/zte/zx279133
+	$(CP) $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin \
+		$(LINUX_DIR)/firmware/zte/zx279133/mcode_intel.bin
+endef
+
+$(eval $(call BuildTarget))

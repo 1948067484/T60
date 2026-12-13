@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * ZTE ZXHN F7010U (ZX279131, 512 MiB DDR3, 256 MiB SPI-NAND)
+ *
+ * Boot-only DTS v0:
+ *   - reuses ZX279133 SoC infrastructure (clock/reset/pinctrl/gpio/uart/spifc/mdio)
+ *   - keeps NPPT/PON/XPCS nodes disabled; 4GE switch driver is added later
+ *   - stock SPI-NAND partitions are read-only for bring-up
+ */
+/dts-v1/;
+#include "zx279133.dtsi"
+
+/ {
+	model = "ZTE ZXHN F7010U";
+	compatible = "zte,f7010u", "zte,zx279131";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>; /* 512 MiB */
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog0 {
+	timeout-sec = <60>;
+	status = "okay";
+};
+
+&spifc {
+	status = "okay";
+	spi-max-frequency = <50000000>;
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+		partitions-only;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* stock /proc/mtd layout; read-only during bring-up */
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x000e0000>;
+				read-only;
+			};
+			partition@e0000 {
+				label = "others";
+				reg = <0x000e0000 0x00080000>;
+				read-only;
+			};
+			partition@160000 {
+				label = "parameter tags";
+				reg = <0x00160000 0x00100000>;
+				read-only;
+			};
+			partition@260000 {
+				label = "wlan";
+				reg = <0x00260000 0x00100000>;
+				read-only;
+			};
+			partition@360000 {
+				label = "usercfg";
+				reg = <0x00360000 0x00200000>;
+				read-only;
+			};
+			partition@560000 {
+				label = "middle";
+				reg = <0x00560000 0x00100000>;
+				read-only;
+			};
+			partition@660000 {
+				label = "kernel1";
+				reg = <0x00660000 0x02300000>;
+				read-only;
+			};
+			partition@2960000 {
+				label = "kernel2";
+				reg = <0x02960000 0x02300000>;
+				read-only;
+			};
+			partition@4c60000 {
+				label = "osgi1";
+				reg = <0x04c60000 0x03900000>;
+				read-only;
+			};
+			partition@8560000 {
+				label = "osgi2";
+				reg = <0x08560000 0x03900000>;
+				read-only;
+			};
+			partition@be60000 {
+				label = "plugin_data";
+				reg = <0x0be60000 0x04180000>;
+				read-only;
+			};
+			partition@ffe0000 {
+				label = "bootrom";
+				reg = <0x0ffe0000 0x00020000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/* The stock NAND is on SPIFC; leave the Denali controller node off. */
+&nand {
+	status = "disabled";
+};
+
+/*
+ * 4GE PHY bus. Addresses 0xb..0xe are provisional; mdio scan will confirm.
+ * No phy-handle consumer yet, so this only creates the MDIO bus for later.
+ */
+&mdio0 {
+	status = "okay";
+
+	phy11: ethernet-phy@b {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xb>;
+	};
+	phy12: ethernet-phy@c {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xc>;
+	};
+	phy13: ethernet-phy@d {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xd>;
+	};
+	phy14: ethernet-phy@e {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xe>;
+	};
+};
+
+/* ZX279133 PON/XPCS blocks are not the F7010U PON topology. Keep them off. */
+&pon_serdes {
+	status = "disabled";
+};
+
+&uni_serdes {
+	status = "disabled";
+};
+
+&xpcs0 {
+	status = "disabled";
+};
+
+&xpcs1 {
+	status = "disabled";
+};
+
+&nppt {
+	status = "disabled";
+};

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * ZTE T60G (ZX279131, 512 MiB DDR3, 256 MiB NAND)
+ *
+ * Boot-only DTS v0:
+ *   - reuses ZX279133 SoC infrastructure (clock/reset/pinctrl/gpio/uart/mdio)
+ *   - keeps NPPT/PON/XPCS nodes disabled; 4GE switch driver is added later
+ *   - stock NAND partitions are read-only for bring-up
+ */
+/dts-v1/;
+#include "zx279133.dtsi"
+
+/ {
+	model = "ZTE T60G";
+	compatible = "zte,t60g", "zte,zx279131";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>; /* 512 MiB */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		bmu_reserved: bmu-reserved-memory {
+			size = <0x0 0x01300000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		se_hash_reserved: se-hash-reserved-memory {
+			size = <0x0 0x01000000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		idm_reserved: idm-reserved-memory {
+			size = <0x0 0x00a00000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		se_ddr_reserved: buffer@91000000 {
+			reg = <0x0 0x91000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+	/* ZX279131 UART0 is SPI 12; zx279133.dtsi has SPI 31. */
+	interrupts = <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>;
+};
+
+&watchdog0 {
+	timeout-sec = <60>;
+	status = "okay";
+};
+
+&nand {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	nand-ecc-strength = <4>;
+	nand-ecc-step-size = <512>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* stock /proc/mtd layout, read-only during bring-up */
+		partition@0 {
+			label = "u-boot";
+			reg = <0x00000000 0x00200000>;
+			read-only;
+		};
+		partition@200000 {
+			label = "parameter tags";
+			reg = <0x00200000 0x00400000>;
+			read-only;
+		};
+		partition@600000 {
+			label = "kernel0";
+			reg = <0x00600000 0x02000000>;
+			read-only;
+		};
+		partition@2600000 {
+			label = "middleware";
+			reg = <0x02600000 0x00400000>;
+			read-only;
+		};
+		partition@2a00000 {
+			label = "usercfg";
+			reg = <0x02a00000 0x00800000>;
+			read-only;
+		};
+		partition@3200000 {
+			label = "kernel1";
+			reg = <0x03200000 0x02000000>;
+			read-only;
+		};
+		partition@5200000 {
+			label = "others";
+			reg = <0x05200000 0x00600000>;
+			read-only;
+		};
+		partition@5800000 {
+			label = "wlan";
+			reg = <0x05800000 0x00400000>;
+			read-only;
+		};
+		partition@5c00000 {
+			label = "phoneapp";
+			reg = <0x05c00000 0x00200000>;
+			read-only;
+		};
+		partition@5e00000 {
+			label = "osgi";
+			reg = <0x05e00000 0x01e00000>;
+			read-only;
+		};
+		partition@7c00000 {
+			label = "plugin_data";
+			reg = <0x07c00000 0x06300000>;
+			read-only;
+		};
+		partition@df00000 {
+			label = "osgi1";
+			reg = <0x0df00000 0x01e00000>;
+			read-only;
+		};
+		partition@fd00000 {
+			label = "phoneapp1";
+			reg = <0x0fd00000 0x00200000>;
+			read-only;
+		};
+		partition@ff00000 {
+			label = "GN25L95_datas";
+			reg = <0x0ff00000 0x00100000>;
+			read-only;
+		};
+	};
+};
+
+&spifc {
+	status = "disabled";
+};
+
+/* T60G bring-up: the generic ZX279133 PWM CPU regulator aborts on this board. */
+&cpu_regulator {
+	status = "disabled";
+};
+
+/* T60G bring-up: do not touch the stock NAND; boot from FIT ramdisk only. */
+&nand {
+	status = "disabled";
+};
+
+/*
+ * 4GE PHY bus. Addresses 0xb..0xe are provisional; mdio scan will confirm.
+ * No phy-handle consumer yet, so this only creates the MDIO bus for later.
+ */
+&mdio0 {
+	status = "disabled";
+
+	rtl8372n_smi: switch-controller@1d {
+		compatible = "realtek,rtl8372n";
+		reg = <0x1d>;
+	};
+
+	phy11: ethernet-phy@b {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xb>;
+	};
+	phy12: ethernet-phy@c {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xc>;
+	};
+	phy13: ethernet-phy@d {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xd>;
+	};
+	phy14: ethernet-phy@e {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xe>;
+	};
+};
+
+/*
+ * v9: enable the ZX279133 PON/NPPT/4GE blocks and see how much the T60G
+ * topology matches.  The stock T60G 4GE path is switch.ko + fpga_read_reg;
+ * this DT is the ZWRT-native NPPT path and must be validated on the board.
+ */
+&pon_serdes {
+	status = "disabled";
+};
+
+&uni_serdes {
+	status = "disabled";
+};
+
+&xpcs0 {
+	status = "disabled";
+};
+
+&xpcs1 {
+	status = "disabled";
+};
+
+&nppt {
+	status = "disabled";
+	zte,direct-multi-port;
+	zte,primary-xmac = <1>;
+	zte,primary-hw-port = <6>;
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
+			<&se_ddr_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
+	pcs-handle = <&xpcs1>;
+	phys = <&pon_serdes>;
+	phy-names = "serdes";
+	phy-mode = "2500base-x";
+
+	pon_port: pon {
+		compatible = "zte,zx279133-pon", "zte,zx279133-sg351-pon";
+		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pon_ben_pins>;
+		status = "okay";
+	};
+
+	lan_cpu: ethernet-lan-cpu {
+		compatible = "zte,zx279133-lan-conduit";
+	};
+
+	switch {
+		compatible = "zte,zx279133-rtl8372n";
+		zte,mdio-handle = <&rtl8372n_smi>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@4 { reg = <4>; label = "lan1"; phy-mode = "internal"; };
+			port@5 { reg = <5>; label = "lan2"; phy-mode = "internal"; };
+			port@6 { reg = <6>; label = "lan3"; phy-mode = "internal"; };
+			port@7 { reg = <7>; label = "lan4"; phy-mode = "internal"; };
+			port@8 {
+				reg = <8>;
+				ethernet = <&lan_cpu>;
+				phy-mode = "10gbase-r";
+				fixed-link { speed = <10000>; full-duplex; };
+			};
+		};
+	};
+
+	direct_ge_ports: ge-ports {
+		compatible = "zte,zx279133-direct-ge-ports", "zte,zx279133-sg351-ge-ports";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		port@3 { reg = <3>; phy-handle = <&phy14>; phy-mode = "gmii"; };
+		port@2 { reg = <2>; phy-handle = <&phy13>; phy-mode = "gmii"; };
+		port@1 { reg = <1>; phy-handle = <&phy12>; phy-mode = "gmii"; };
+		port@0 { reg = <0>; phy-handle = <&phy11>; phy-mode = "gmii"; };
+	};
+};
