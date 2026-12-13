@@ -182,7 +182,34 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log-t60g
-          path: build.log
+          path: |
+            build.log
+            ZWRT/logs
+            ZWRT/bin/targets/zte/zx279131/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # 失败时把 per-target 详细日志单独捞出来（OpenWrt 把子错误吞进 logs/）
+      - name: 失败时收集详细日志
+        if: failure()
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/ZWRT" || exit 0
+          mkdir -p "$GITHUB_WORKSPACE/fail-logs"
+          cp -a logs "$GITHUB_WORKSPACE/fail-logs/" 2>/dev/null || true
+          find build_dir -maxdepth 4 -name 'linux-*' -type d 2>/dev/null | head -5 | while read d; do
+            n=$(basename "$d")
+            for f in "$d/.config" "$d/Module.symvers"; do
+              [ -f "$f" ] && cp -a "$f" "$GITHUB_WORKSPACE/fail-logs/${n}_$(basename $f)" 2>/dev/null || true
+            done
+          done
+
+      - name: 上传失败日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fail-logs-t60g
+          path: fail-logs
           if-no-files-found: ignore
           retention-days: 7
 
