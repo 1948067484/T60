@@ -1,0 +1,247 @@
+name: Build ImmortalWrt/ZWRT (ZTE ZX279131 T60G)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: "ZWRT 上游 commit/分支（默认 5093e54，与本地编译机一致）"
+        required: false
+        default: "5093e544bb721c4e82a5b1174a6749c547a83bf0"
+        type: string
+      extra_config:
+        description: "追加到 .config 的配置行（可留空）"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "构建完成后自动发布 GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Release 标签（留空则自动使用 t60g-<运行编号>）"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-t60g-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZWRT_REPO: https://github.com/1948067484/ZWRT.git
+  ZWRT_DEFAULT_REF: 5093e544bb721c4e82a5b1174a6749c547a83bf0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      EXTRA: ${{ github.event.inputs.extra_config }}
+      ZWRT_REF: ${{ github.event.inputs.zwrt_ref || '5093e544bb721c4e82a5b1174a6749c547a83bf0' }}
+      RELEASE_TAG: ${{ (github.event_name == 'push' && github.ref_name) || (github.event.inputs.release_tag != '' && github.event.inputs.release_tag) || format('t60g-{0}-{1}', github.run_number, github.run_attempt) }}
+
+    steps:
+      - name: 检出本仓库（T60）
+        uses: actions/checkout@v4
+        with:
+          path: T60
+          fetch-depth: 1
+
+      - name: 释放磁盘空间
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 检出 ZWRT 上游（固定 commit）
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/zwrt"
+          cd "$RUNNER_TEMP/zwrt"
+          git init -q .
+          git remote add origin "$ZWRT_REPO"
+          for i in 1 2 3; do
+            git fetch -q --depth 1 origin "$ZWRT_REF" && break
+            echo "fetch 失败，重试 $i"; sleep 10
+          done
+          git checkout -q FETCH_HEAD
+          echo "ZWRT 实际 commit: $(git rev-parse HEAD)"
+          mv "$RUNNER_TEMP/zwrt" "$GITHUB_WORKSPACE/ZWRT"
+
+      - name: 套用 T60 目标树与配置
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          rm -rf ZWRT/target/linux/zte
+          cp -a T60/target/linux/zte ZWRT/target/linux/
+          cp T60/configs/t60g.config ZWRT/.config
+          ls ZWRT/target/linux/zte/zx279131/
+          test -f ZWRT/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279131-t60g.dts
+          grep -q 'zx279131' ZWRT/target/linux/zte/Makefile
+
+      - name: 环境检查
+        run: |
+          df -h /
+          nproc
+          free -h
+
+      - name: 安装编译依赖
+        shell: bash
+        run: |
+          sudo apt-get update
+          PKGS=(
+            build-essential bison flex gettext texinfo libncurses-dev
+            unzip rsync bc scons python3 python3-pip python3-setuptools
+            python3-ply python3-pyelftools python3-docutils python3-dev
+            git subversion libssl-dev libelf-dev libltdl-dev libtool
+            autoconf automake pkg-config gawk gperf wget cpio patch
+            device-tree-compiler ccache ecj fastjar libglib2.0-dev
+            libgmp3-dev libmpc-dev libmpfr-dev zlib1g-dev libyaml-dev
+            swig xmlto help2man intltool squashfs-tools zstd lz4 xz-utils
+            file vim-common upx-ucl lrzsz genisoimage qemu-utils re2c
+            haveged antlr3 asciidoc ack dwarves clang lld llvm ninja-build cmake
+          )
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}" || {
+            echo "批量安装失败，逐个重试"
+            for p in "${PKGS[@]}"; do
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" || echo "missing: $p"
+            done
+          }
+
+      - name: 缓存下载目录
+        uses: actions/cache@v4
+        with:
+          path: ZWRT/dl
+          key: dl-t60g-${{ env.ZWRT_REF }}-${{ hashFiles('configs/t60g.config') }}
+          restore-keys: |
+            dl-t60g-
+            dl-
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-t60g-${{ env.ZWRT_REF }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-t60g-${{ env.ZWRT_REF }}-
+            ccache-t60g-
+
+      - name: 更新 feeds 并生成 .config
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_MAXSIZE=5G
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          echo "CONFIG_CCACHE=y" >> .config
+          if [ -n "${EXTRA}" ]; then
+            printf '%s\n' "${EXTRA}" >> .config
+          fi
+          make defconfig
+
+          # 目标与设备 profile 必须生效，否则后面全是白编
+          grep -q '^CONFIG_TARGET_zte=y' .config
+          grep -q '^CONFIG_TARGET_zte_zx279131=y' .config
+          grep -q '^CONFIG_TARGET_zte_zx279131_DEVICE_zte_t60g=y' .config
+          grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' .config
+          echo "=== 关键配置 ==="
+          grep -E '^CONFIG_TARGET_(zte|SUBTARGET)|^CONFIG_TARGET_zte_zx279131_DEVICE|^CONFIG_CCACHE' .config
+
+      - name: 预下载源码包
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          make -j"$(nproc)" download || make -j1 download || echo "部分源码包下载失败，交给编译阶段重试"
+
+      - name: 编译固件
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_MAXSIZE=5G
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-t60g
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 校验产物
+        if: success()
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          echo "=== 内核是否真的链出 Image ==="
+          find build_dir -name 'Image' -path '*linux-*' -exec ls -lh {} \; || true
+          echo "=== 产物目录 ==="
+          ls -lh bin/targets/zte/zx279131/
+          test -n "$(find bin/targets/zte/zx279131 -maxdepth 1 -name '*.itb' -print -quit)" \
+            || { echo "没有生成 .itb：内核/rootfs 阶段失败"; tail -80 "$GITHUB_WORKSPACE/build.log"; exit 1; }
+
+      - name: 收集固件
+        if: success()
+        shell: bash
+        run: |
+          set -e
+          mkdir -p out
+          find ZWRT/bin/targets/zte/zx279131 -maxdepth 1 -type f \
+            \( -name "*.itb" -o -name "*.bin" -o -name "*.tar" -o -name "sha256sums" -o -name "*.manifest" \) \
+            -exec cp -v {} out/ \;
+          cp ZWRT/.config out/t60g.config
+          cd out
+          find . -maxdepth 1 -type f ! -name 'sha256sums' -print0 | sort -z | xargs -0 sha256sum > sha256sums
+          ls -lh
+
+      - name: 上传固件
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-zte-zx279131-t60g
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 GitHub Release
+        if: success() && (github.event_name == 'push' || github.event.inputs.publish_release == 'true')
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ZWRT ZX279131 T60G ${{ env.RELEASE_TAG }}
+          body: |
+            ZTE T66G / 板型 131G（ZX279131，2×Cortex-A53）ZWRT 自动构建
+
+            - 本仓库 commit：`${{ github.sha }}`
+            - ZWRT 上游 commit：`${{ env.ZWRT_REF }}`
+            - Actions Run：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            - 产物：initramfs FIT（RAM 启动，不写 NAND）、manifest、sha256sums
+
+            **仍未验证**：PON SerDes 寄存器布局、PON 中断号（SPI 23 vs 37）、
+            4GE RTL8372N 的 SMI/PHY 地址、BOSA frontend 节点。
+            刷机前保留原厂 mtd0 全片备份。
+          files: out/*
+          generate_release_notes: false
+          draft: false
+          prerelease: true

@@ -48,6 +48,14 @@
 
 ## 构建
 
+### 云端（GitHub Actions）
+
+`.github/workflows/build-t60g.yml`：Actions → **Build ImmortalWrt/ZWRT (ZTE ZX279131 T60G)** →
+Run workflow。跑完自动出 initramfs FIT，可勾选直接发 Release。上游 commit 通过 `zwrt_ref`
+输入固定（默认 `5093e54`，与本地编译机一致），`dl/` 与 ccache 走 Actions 缓存，第二次起快很多。
+
+### 本地
+
 ```bash
 # 在 ZWRT 树里覆盖本仓库的 target/linux/zte
 git clone https://github.com/1948067484/ZWRT.git
