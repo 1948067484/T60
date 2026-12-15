@@ -235,7 +235,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,6989 @@
+@@ -0,0 +1,6988 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -7203,7 +7203,6 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +}
 +
 +static const struct of_device_id zx279133_pon_of_match[] = {
-+	{ .compatible = "zte,zx279131-pon" },
 +	{ .compatible = "zte,zx279132-pon" },
 +	{ .compatible = "zte,zx279133-pon" },
 +	{ .compatible = "zte,zx279133-sg351-pon" },

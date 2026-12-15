@@ -170,7 +170,8 @@ define Device/zte_t60g
   DEVICE_DTS_CONFIG := config-1
   KERNEL_INITRAMFS = kernel-bin | gzip | fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
-  DEVICE_PACKAGES := ip-full ethtool mdio-tools mtd ubi-utils nand-utils
+  DEVICE_PACKAGES := ip-full ethtool mdio-tools mtd ubi-utils nand-utils \
+	kmod-zte-zx279131-pon
   IMAGES :=
   SUPPORTED_DEVICES += zte,t60g
 endef

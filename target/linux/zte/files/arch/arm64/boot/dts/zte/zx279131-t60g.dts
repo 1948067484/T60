@@ -211,7 +211,8 @@
 	reg = <0x0 0x10e40000 0x0 0x10000>,
 	      <0x0 0x10e30000 0x0 0x10000>,
 	      <0x0 0x10e100c0 0x0 0x8>;
-	status = "okay";
+	/* handled directly by the standalone zx279131-pon driver */
+	status = "disabled";
 };
 
 &uni_serdes {
@@ -223,11 +224,12 @@
 };
 
 &xpcs1 {
-	status = "okay";
+	status = "disabled";
 };
 
 &nppt {
-	status = "okay";
+	/* ZX279131 has no NPPT/NPU block; see pon@17000000 below */
+	status = "disabled";
 	zte,direct-multi-port;
 	zte,primary-xmac = <1>;
 	zte,primary-hw-port = <6>;
@@ -284,5 +286,32 @@
 		port@2 { reg = <2>; phy-handle = <&phy13>; phy-mode = "gmii"; };
 		port@1 { reg = <1>; phy-handle = <&phy12>; phy-mode = "gmii"; };
 		port@0 { reg = <0>; phy-handle = <&phy11>; phy-mode = "gmii"; };
+	};
+};
+
+
+/*
+ * Standalone ZX279131 XPON block (T60G): SerDes + XMAC + PLOAM state machine,
+ * driven by drivers/net/ethernet/zte/zx279131-pon.c.  The ZX279133
+ * NPPT/XPCS stack does not exist on this SoC, so the windows are listed
+ * here directly for the 131 driver.
+ */
+/ {
+	pon: pon@17000000 {
+		compatible = "zte,zx279131-pon";
+		reg = <0x0 0x17000000 0x0 0x1000000>,	/* XMAC / PON */
+		      <0x0 0x10e40000 0x0 0x10000>,	/* SerDes */
+		      <0x0 0x10e10000 0x0 0x10000>,	/* top_crm */
+		      <0x0 0x10e00000 0x0 0x10000>,	/* sys_ctrl */
+		      <0x0 0x10e20000 0x0 0x10000>,	/* pin_mux */
+		      <0x0 0x10e30000 0x0 0x10000>,	/* ncs_pll */
+		      <0x0 0x14f0d000 0x0 0x1000>;	/* efuse */
+		reg-names = "pon", "serdes", "topcrm", "sysctrl",
+			    "pinmux", "ncspll", "efuse";
+		/* Stock T60G/T66G device tree reports the PON IRQ as 0x17. */
+		interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pon_ben_pins>;
+		status = "okay";
 	};
 };

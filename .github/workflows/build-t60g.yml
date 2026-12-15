@@ -88,6 +88,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           rm -rf ZWRT/target/linux/zte
           cp -a T60/target/linux/zte ZWRT/target/linux/
+          cp T60/package/kernel/linux/modules/zte-zx279131.mk ZWRT/package/kernel/linux/modules/
           cp T60/configs/t60g.config ZWRT/.config
           ls ZWRT/target/linux/zte/zx279131/
           test -f ZWRT/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279131-t60g.dts

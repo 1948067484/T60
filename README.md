@@ -28,10 +28,25 @@
 - `target/linux/zte/zx279131/`（target.mk、config-7.3、base-files）、`zx279131-t60g.dts`、
   `zx279131-t60g-diag.dts`、`zx279131-f7010u.dts`、`image/pon-onus.mk` 里的 `Device/zte_t60g`
   profile：**已有骨架**。
-- `patches-7.3/420-net-zx279133-pon.patch`：已加 `is_zx279131` 分支 —— SerDes 窗口 `0x10e40000`、
-  PLL 窗口 `0x10e30000`、of_match 加 `"zte,zx279131-pon"`。
-- `zx279131-t60g.dts`：`&pon_serdes` 改 5 窗 reg、`pon_port` compatible 前置 `zte,zx279131-pon`、
-  PON 中断改 `GIC_SPI 23`（依据原厂 DT `0x17`）。
+- `patches-7.3/420-net-zx279133-pon.patch`：`is_zx279131` 分支保留（SerDes 窗口/ PLL 窗口），
+  但 of_match 里 `"zte,zx279131-pon"` 已删除 —— 131 不再走 133 驱动（133 驱动依赖 NPPT，131 没有 NPPT）。
+- `patches-7.3/440-net-zx279131-pon.patch`：**新增独立 131 XPON 驱动**
+  `drivers/net/ethernet/zte/zx279131-pon.c`（约 1650 行，从零写，不依赖 133 NPPT/NPU 栈）：
+  top_crm PLL（仅 +0x40/+0x4c）、131 SerDes 24 字默认表 + 字段序列、XMAC XGPON 初始化
+  （mac mode 3 / PLOAM_CFG 0x20 / SnAlloc 0x5947c / Profile 表 0x59890 / EqD 0x59410），
+  轮询 PLOAM 状态机 O1→O3→O4→O5（SN/REG_ID + AES-CMAC MIC、Ranging、ACK、Assign_Alloc-ID、
+  Deactivate、Disable_Serial_Number），netdev `pon0` + `/sys/class/net/pon0/xpon/*` + debugfs。
+  寄存器语义来自 6.18.52 `zx279131-xpon.ko` 反汇编。
+- `zx279131-t60g.dts`：`&nppt`、`&pon_serdes`、`&xpcs1` 改 `disabled`，新增根级节点
+  `pon@17000000`（compatible `zte,zx279131-pon`，7 窗 reg，`GIC_SPI 23`，`pon_ben_pins`）；
+  `zx279131-t60g-diag.dts` 同步加同一节点。
+- `package/kernel/linux/modules/zte-zx279131.mk`：`kmod-zte-zx279131-pon`（FILES
+  `zx279131-pon.ko`，AutoLoad 32）；`Device/zte_t60g` 的 `DEVICE_PACKAGES` 与 `configs/t60g.config`
+  已加入该包；CI 把该 mk 拷进 ZWRT `package/kernel/linux/modules/`。
+- `zx279131/config-7.3` 增加 `CONFIG_ZTE_ZX279131_PON=m`。
+- 已做的静态验证：`zx279131-pon.c` 用 aarch64 gcc 14.3 交叉编译（W=1）零告警；
+  `zx279131-t60g.dtb` / `-diag.dtb` 用内核 7.3.7 dtc 编译通过；440 补丁 `patch --dry-run` 通过。
+  **尚未上板、尚未全量构建。**
 - 镜像只出 **initramfs FIT**（`IMAGES :=` 为空、DTS 里 `&nand status="disabled"`）：RAM 启动，
   断电回原厂，不写 NAND。
 - 完整固件构建在本地编译机（4 核 / 5.8 G，Debian 13）跑 `make -j4`，产物目标
@@ -39,12 +54,13 @@
 
 ## 未验证 / 已知风险
 
-1. ZX279131 的 SerDes 寄存器布局是否与 ZX279133 逐字段一致 —— 目前仍走 `zx279133_pon_hw_init`。
-2. PON 中断号：原厂 DT 给 `SPI 23`，厂商 F7610U DT 给 `SPI 37`，两者矛盾，未裁定。
-3. `pon_serdes_pll_base = 0x10e30000`（ncs_pll）是否就是 133 语义下的 SerDes PLL。
+1. 新 131 驱动的 XMAC 寄存器偏移取自 133 同 IP 驱动 + 6.18.52 ko 反汇编，是否与 7.3.7 实机逐位一致未上板验证。
+2. PON 中断号：原厂 DT 给 `SPI 23`，厂商 F7610U DT 给 `SPI 37`，两者矛盾，未裁定（当前 DT 用 23）。
+3. v0.1 只做到 PLOAM 注册到 O5；OMCI（omci0）/ GEM 数据面 / VLAN / PPPoE 尚未实现（计划 v0.2）。
 4. 4GE 的 RTL8372N SMI/PHY 地址是猜的，从未上板扫描。
 5. 光模块 frontend 节点（GN28L95 @ `0x51` + GPIO 47/48/45）尚未按 131 写进 DTS。
 6. LOID / 宽带账号未提供，OLT 侧是否放行未知；原厂 `LoidState=0` 的解释仍悬空。
+7. SN/REG_ID 默认由 module param `sn=` / `regid=` 或 DT `zte,serial-number` / `zte,registration-id` 提供，板子实际值未确认。
 
 ## 构建
 
