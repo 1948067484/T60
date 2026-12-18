@@ -32,26 +32,13 @@
 		#size-cells = <2>;
 		ranges;
 
-		bmu_reserved: bmu-reserved-memory {
-			size = <0x0 0x01300000>;
-			alignment = <0x0 0x1000>;
-			no-map;
+		/* ZX279131 PP buffer pool and rings, same layout as stock DT */
+		pp_pool: pp-pool@9cc00000 {
+			reg = <0x0 0x9cc00000 0x0 0x1900000>;
 		};
 
-		se_hash_reserved: se-hash-reserved-memory {
-			size = <0x0 0x01000000>;
-			alignment = <0x0 0x1000>;
-			no-map;
-		};
-
-		idm_reserved: idm-reserved-memory {
-			size = <0x0 0x00a00000>;
-			alignment = <0x0 0x1000>;
-			no-map;
-		};
-
-		se_ddr_reserved: buffer@91000000 {
-			reg = <0x0 0x91000000 0x0 0x02000000>;
+		pp_rings: pp-rings@9e500000 {
+			reg = <0x0 0x9e500000 0x0 0x300000>;
 			no-map;
 		};
 	};
@@ -163,17 +150,40 @@
 	status = "disabled";
 };
 
+/*
+ * T60G: CPU runs from the fixed 0.9V BUCK rail (hardware manual p144), so
+ * there is no software-controlled CPU supply.  Drop cpu-supply to let
+ * cpufreq-dt bind and drive the a53_mclk mux / CPU PLL directly.
+ */
+&{/cpus/cpu@0} {
+	/delete-property/ cpu-supply;
+};
+
+&{/cpus/cpu@1} {
+	/delete-property/ cpu-supply;
+};
+
+/*
+ * ZX279131 hardware manual p4: Cortex-A53 cluster rated up to 1.2 GHz.
+ * Keep the OPP table capped at 1.2 GHz (drop the 1.3/1.4 GHz entries).
+ */
+&cpu_opp_table {
+	/delete-node/ opp-1300000000;
+	/delete-node/ opp-1400000000;
+};
+
 /* T60G bring-up: do not touch the stock NAND; boot from FIT ramdisk only. */
 &nand {
 	status = "disabled";
 };
 
 /*
- * 4GE PHY bus. Addresses 0xb..0xe are provisional; mdio scan will confirm.
- * No phy-handle consumer yet, so this only creates the MDIO bus for later.
+ * 4GE PHY bus. Replaced by the dedicated zx279131-eth driver, which owns
+ * the MDIO window at 0x14f01000.  Disable the generic MDIO bus so its
+ * ioremap does not conflict; the PHY subnodes are unused by the new driver.
  */
 &mdio0 {
-	status = "okay";
+	status = "disabled";
 
 	rtl8372n_smi: switch-controller@1d {
 		compatible = "realtek,rtl8372n";
@@ -198,11 +208,6 @@
 	};
 };
 
-/*
- * v9: enable the ZX279133 PON/NPPT/4GE blocks and see how much the T60G
- * topology matches.  The stock T60G 4GE path is switch.ko + fpga_read_reg;
- * this DT is the ZWRT-native NPPT path and must be validated on the board.
- */
 /*
  * ZX279131 PON SerDes lives in the 0x10e4_0000 window (sysctrl block),
  * not at 0x1600_0000 (that is USB3 on this SoC). PLL window 0x10e3_0000.
@@ -233,9 +238,6 @@
 	zte,direct-multi-port;
 	zte,primary-xmac = <1>;
 	zte,primary-hw-port = <6>;
-	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
-			<&se_ddr_reserved>;
-	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
 	pcs-handle = <&xpcs1>;
 	phys = <&pon_serdes>;
 	phy-names = "serdes";
@@ -245,7 +247,7 @@
 		compatible = "zte,zx279131-pon", "zte,zx279133-pon",
 			     "zte,zx279133-sg351-pon";
 		/* Stock T66G device tree reports the PON IRQ as 0x17. */
-		interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
+		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pon_ben_pins>;
 		status = "okay";
@@ -289,6 +291,28 @@
 	};
 };
 
+/*
+ * ZX279131 PP/SW 4-port GE Ethernet (lan1..lan4).
+ * Direct register-level driver ported from the stock 6.18 BSP.
+ */
+/ {
+	ethernet@18000000 {
+		compatible = "zte,zx279131-eth";
+		reg = <0x0 0x18000000 0x0 0x1000000>,	/* PP */
+		      <0x0 0x1a000000 0x0 0x1000000>,	/* SW */
+		      <0x0 0x14f01000 0x0 0x1000>,	/* MDIO */
+		      <0x0 0x10e10000 0x0 0x1000>,	/* topcrm */
+		      <0x0 0x14f0d000 0x0 0x1000>,	/* efuse */
+		      <0x0 0x17000000 0x0 0x300000>;	/* PON window */
+		reg-names = "pp", "sw", "mdio", "topcrm", "efuse", "pon";
+		interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&lsp1_clk ZX279133_LSP1_CLK_MDIO0_WCLK>,
+			 <&lsp1_clk ZX279133_LSP1_CLK_MDIO0_PCLK>;
+		clock-names = "mdio_wclk", "mdio_pclk";
+		memory-region = <&pp_pool>, <&pp_rings>;
+		status = "okay";
+	};
+};
 
 /*
  * Standalone ZX279131 XPON block (T60G): SerDes + XMAC + PLOAM state machine,
@@ -309,9 +333,23 @@
 		reg-names = "pon", "serdes", "topcrm", "sysctrl",
 			    "pinmux", "ncspll", "efuse";
 		/* Stock T60G/T66G device tree reports the PON IRQ as 0x17. */
-		interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
+		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>;
+		tx-power-gpios = <&gpio3 0 1>; /* p3-1, active low */
 		pinctrl-names = "default";
 		pinctrl-0 = <&pon_ben_pins>;
 		status = "okay";
 	};
+};
+
+/*
+ * BOSA (GN28L95) management bus: stock T60G registers i2c-0 at 14f03000
+ * (100 kHz) and binds zx279131-bosa at 0x51.  Enable it for the userspace
+ * calibration tool (gn28l95-cal).
+ */
+&i2c0 {
+	status = "okay";
+};
+/* zx279131-t60g-gpio3-disable: SPI37 belongs to PON on T60G, not GPIO3 */
+&gpio3 {
+	status = "disabled";
 };

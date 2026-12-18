@@ -1,0 +1,37 @@
+{
+	"admin/network/t60g-pon": {
+		"title": "PON Access",
+		"order": 36,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-t60g-pon" ],
+			"uci": { "pon": true }
+		}
+	},
+	"admin/network/t60g-pon/status": {
+		"title": "Link & Optical",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "t60g-pon/status"
+		}
+	},
+	"admin/network/t60g-pon/config": {
+		"title": "Parameters",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "t60g-pon/config"
+		}
+	},
+	"admin/network/t60g-pon/diagnostics": {
+		"title": "Diagnostics & Backup",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "t60g-pon/diagnostics"
+		}
+	}
+}

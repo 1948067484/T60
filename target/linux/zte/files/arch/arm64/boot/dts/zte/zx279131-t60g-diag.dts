@@ -298,7 +298,7 @@
 		reg-names = "pon", "serdes", "topcrm", "sysctrl",
 			    "pinmux", "ncspll", "efuse";
 		/* Stock T60G/T66G device tree reports the PON IRQ as 0x17. */
-		interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
+		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pon_ben_pins>;
 		status = "okay";

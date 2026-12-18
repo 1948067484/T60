@@ -1743,7 +1743,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
-@@ -0,0 +1,887 @@
+@@ -0,0 +1,895 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -1795,6 +1795,8 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	    interface != PHY_INTERFACE_MODE_SGMII)
 +		return ERR_PTR(-EOPNOTSUPP);
 +
++	if (!eth->xpcs)
++		return NULL;
 +	return xpcs_to_phylink_pcs(eth->xpcs);
 +}
 +
@@ -1850,18 +1852,24 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 + */
 +static int zx279133_xpcs_read(struct zx279133_eth *eth, int devad, int reg)
 +{
++	if (!eth->xpcs_mdiodev)
++		return -ENODEV;
 +	return mdiodev_c45_read(eth->xpcs_mdiodev, devad, reg);
 +}
 +
 +static int zx279133_xpcs_write(struct zx279133_eth *eth, int devad, int reg,
 +			       u16 val)
 +{
++	if (!eth->xpcs_mdiodev)
++		return -ENODEV;
 +	return mdiodev_c45_write(eth->xpcs_mdiodev, devad, reg, val);
 +}
 +
 +static int zx279133_xpcs_modify(struct zx279133_eth *eth, int devad, int reg,
 +				u16 mask, u16 set)
 +{
++	if (!eth->xpcs_mdiodev)
++		return -ENODEV;
 +	return mdiodev_c45_modify(eth->xpcs_mdiodev, devad, reg, mask, set);
 +}
 +
@@ -2633,7 +2641,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +};
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -0,0 +1,866 @@
+@@ -0,0 +1,870 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -3220,32 +3228,35 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +				     "failed to get SerDes PHY\n");
 +
 +	pcs_np = of_parse_phandle(dev->of_node, "pcs-handle", 0);
-+	if (!pcs_np)
-+		return dev_err_probe(dev, -ENODEV, "PCS phandle is missing\n");
-+
-+	eth->xpcs_mdiodev = fwnode_mdio_find_device(of_fwnode_handle(pcs_np));
-+	if (!eth->xpcs_mdiodev) {
-+		of_node_put(pcs_np);
-+		return dev_err_probe(dev, -EPROBE_DEFER,
++	if (pcs_np) {
++		eth->xpcs_mdiodev = fwnode_mdio_find_device(of_fwnode_handle(pcs_np));
++		if (!eth->xpcs_mdiodev) {
++			of_node_put(pcs_np);
++			return dev_err_probe(dev, -EPROBE_DEFER,
 +				     "XPCS MDIO device is unavailable\n");
-+	}
++		}
 +
-+	ret = devm_add_action_or_reset(dev, zx279133_mdio_device_put,
-+				       eth->xpcs_mdiodev);
-+	if (ret) {
++		ret = devm_add_action_or_reset(dev, zx279133_mdio_device_put,
++			       eth->xpcs_mdiodev);
++		if (ret) {
++			of_node_put(pcs_np);
++			return ret;
++		}
++
++		eth->xpcs = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
 +		of_node_put(pcs_np);
-+		return ret;
-+	}
-+
-+	eth->xpcs = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
-+	of_node_put(pcs_np);
-+	if (IS_ERR(eth->xpcs))
-+		return dev_err_probe(dev, PTR_ERR(eth->xpcs),
++		if (IS_ERR(eth->xpcs))
++			return dev_err_probe(dev, PTR_ERR(eth->xpcs),
 +				     "failed to create XPCS handle\n");
 +
-+	ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy, eth->xpcs);
-+	if (ret)
-+		return ret;
++		ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy, eth->xpcs);
++		if (ret)
++			return ret;
++	} else {
++		eth->xpcs = NULL;
++		eth->xpcs_mdiodev = NULL;
++		dev_info(dev, "no PCS phandle: running without XPCS\n");
++	}
 +
 +	ret = device_get_phy_mode(dev);
 +	if (ret < 0)
@@ -3273,7 +3284,8 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	eth->phylink_config.lpi_capabilities =
 +		MAC_2500FD | MAC_1000FD | MAC_100FD;
 +	eth->phylink_config.lpi_timer_default = 1000;
-+	xpcs_config_eee_mult_fact(eth->xpcs, 1);
++	if (eth->xpcs)
++		xpcs_config_eee_mult_fact(eth->xpcs, 1);
 +
 +	eth->phylink = phylink_create(&eth->phylink_config, dev_fwnode(dev),
 +				      eth->host_interface,
@@ -3743,10 +3755,10 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	 * must run before the last reference is dropped.
 +	 */
 +	if (!eth->xpcs_runtime_held) {
-+		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		ret = (eth->xpcs_mdiodev ? pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent) : 0);
 +		if (ret < 0)
 +			goto err_hardware_unprepare;
-+		eth->xpcs_runtime_held = true;
++		eth->xpcs_runtime_held = eth->xpcs_mdiodev != NULL;
 +	}
 +
 +	if (!eth->tx_prepared || !eth->rx_prepared) {
@@ -3775,7 +3787,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	if (first_user && !eth->multi_port_mode) {
 +		zx279133_hardware_unprepare(eth);
 +		if (eth->xpcs_runtime_held) {
-+			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++			if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
 +			eth->xpcs_runtime_held = false;
 +		}
 +	}
@@ -3844,7 +3856,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +		if (last_user) {
 +			zx279133_shared_idm_release(eth, ndev, tx_quiesced);
 +			if (eth->xpcs_runtime_held) {
-+				pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++				if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
 +				eth->xpcs_runtime_held = false;
 +			}
 +		} else {
@@ -5573,10 +5585,10 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +		if (ret)
 +			goto out_unlock;
 +
-+		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		ret = (eth->xpcs_mdiodev ? pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent) : 0);
 +		if (ret < 0)
 +			goto err_hardware_unprepare;
-+		eth->xpcs_runtime_held = true;
++		eth->xpcs_runtime_held = eth->xpcs_mdiodev != NULL;
 +
 +		ret = zx279133_shared_idm_prepare(eth);
 +		if (ret)
@@ -5591,7 +5603,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +err_hardware_unprepare:
 +	zx279133_hardware_unprepare(eth);
 +	if (eth->xpcs_runtime_held) {
-+		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++		if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
 +		eth->xpcs_runtime_held = false;
 +	}
 +out_unlock:
@@ -5664,7 +5676,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	if (last_user) {
 +		zx279133_shared_idm_release(eth, eth->lan_ndev, tx_quiesced);
 +		if (eth->xpcs_runtime_held) {
-+			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++			if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
 +			eth->xpcs_runtime_held = false;
 +		}
 +	} else {
@@ -5833,10 +5845,10 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	}
 +
 +	if (!eth->xpcs_runtime_held) {
-+		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		ret = (eth->xpcs_mdiodev ? pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent) : 0);
 +		if (ret < 0)
 +			goto err_hw;
-+		eth->xpcs_runtime_held = true;
++		eth->xpcs_runtime_held = eth->xpcs_mdiodev != NULL;
 +		did_xpcs = true;
 +	}
 +
@@ -5856,7 +5868,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +
 +err_xpcs:
 +	if (did_xpcs && !eth->datapath_users) {
-+		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++		if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
 +		eth->xpcs_runtime_held = false;
 +	}
 +err_hw:
@@ -5960,10 +5972,10 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +	}
 +
 +	if (!eth->xpcs_runtime_held) {
-+		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		ret = (eth->xpcs_mdiodev ? pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent) : 0);
 +		if (ret < 0)
 +			return ret;
-+		eth->xpcs_runtime_held = true;
++		eth->xpcs_runtime_held = eth->xpcs_mdiodev != NULL;
 +	}
 +	if (!eth->tx_prepared || !eth->rx_prepared) {
 +		ret = zx279133_shared_idm_prepare(eth);

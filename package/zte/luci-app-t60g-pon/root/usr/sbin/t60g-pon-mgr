@@ -1,0 +1,818 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# T60G (ZX279131) XG-PON backend for the ZWRT-style LuCI PON application.
+# Emits the JSON contract consumed by the ZWRT PON frontend, backed by the
+# standalone zx279131-pon driver and its sysfs/debugfs interfaces.
+
+# set -u disabled: jshn.sh uses unguarded JSON_PREFIX
+
+REQ_FILE="/tmp/.t60g-pon.req"
+BIND_REQ_FILE="/tmp/.t60g-pon-bind.req"
+DEBUG_TAR="/tmp/t60g-pon-debug.tar.gz"
+DBG_FILE="/sys/kernel/debug/zx279131-pon/status"
+SYS_MOD="/sys/module/zx279131_pon"
+CALIB_FLAG="/tmp/.t60g-pon-calib-ok"
+
+. /usr/share/libubox/jshn.sh
+
+die() {
+	printf '%s\n' "$*" >&2
+	exit 1
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+read_one() {
+	local f="$1" def="${2:-}"
+	if [ -r "$f" ]; then
+		local v
+		v=$(head -n 1 "$f" 2>/dev/null | tr -d '\r\n')
+		[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	fi
+	printf '%s' "$def"
+}
+
+find_dev() {
+	local p
+	for p in /sys/class/net/*/xpon; do
+		[ -d "$p" ] || continue
+		p="${p#/sys/class/net/}"
+		printf '%s' "${p%/xpon}"
+		return 0
+	done
+	return 1
+}
+
+jbool() {
+	if [ "${2:-0}" = "1" ]; then
+		json_add_boolean "$1" 1
+	else
+		json_add_boolean "$1" 0
+	fi
+}
+
+jint() {
+	local v="${2:-}"
+	is_uint "$v" || v="${3:-0}"
+	json_add_int "$1" "$v"
+}
+
+load_config() {
+	CFG_ENABLED=$(uci -q get pon.main.enabled 2>/dev/null || true)
+	CFG_MODE=$(uci -q get pon.main.mode 2>/dev/null || true)
+	CFG_SN=$(uci -q get pon.main.serial_number 2>/dev/null || true)
+	CFG_REGID=$(uci -q get pon.main.registration_id 2>/dev/null || true)
+	[ -n "$CFG_REGID" ] || CFG_REGID=$(uci -q get pon.main.loid 2>/dev/null || true)
+	CFG_AUTO_CAL=$(uci -q get pon.main.auto_calibrate 2>/dev/null || true)
+	CFG_AUTOPOLL=$(uci -q get pon.main.autopoll 2>/dev/null || true)
+	CFG_BOSA=$(uci -q get pon.main.bosa 2>/dev/null || true)
+	[ "$CFG_ENABLED" = "0" ] || CFG_ENABLED=1
+	[ -n "$CFG_MODE" ] || CFG_MODE=xgpon
+	[ "$CFG_AUTO_CAL" = "0" ] || CFG_AUTO_CAL=1
+	[ "$CFG_AUTOPOLL" = "0" ] || CFG_AUTOPOLL=1
+	[ "$CFG_BOSA" = "0" ] || CFG_BOSA=1
+}
+
+status_json() {
+	local dev x loaded present state state_num onuid sync phy los eqd sn regid
+	local stats ploam_rx=0 ploam_tx=0 ploam_err=0 sn_burst=0 last_id="-" last_seq=0
+	local deact=0 rngto=0 raw statsfile
+	local par_sn par_regid par_auto par_bosa
+	local rx_bytes=0 tx_bytes=0 rx_pkts=0 tx_pkts=0 rx_err=0 tx_err=0 rx_drop=0 tx_drop=0
+	local operstate="down" carrier="0" mac="-" mtu="0"
+	local hostname model kernel uptime upsec memtotal memfree
+	local service_ready=0 tx_en=0 opsd=0 pll=0 cdr=0 dsync=0
+	local opt_calib_status="unknown" backend_state="stopped" fac_vendor="" fac_mac="" calib_ok=0
+	local ddm_line="" ddm_status="-" ddm_page="" ddm_temp_raw="" ddm_vcc_raw="" ddm_bias_raw="" ddm_tx_raw="" ddm_rx_raw=""
+	local opt_rx_power="" opt_tx_power="" opt_tx_bias="" opt_temp="" opt_vcc=""
+
+	load_config
+	loaded=0
+	[ -d "$SYS_MOD" ] && loaded=1
+	dev=$(find_dev 2>/dev/null || true)
+	x=""
+	[ -n "$dev" ] && x="/sys/class/net/$dev/xpon"
+	present=0
+	if [ "$loaded" = "1" ] && [ -n "$dev" ] && [ -d "$x" ]; then
+		present=1
+	fi
+
+	state=""; state_num=0
+	onuid=""; sync="0"; phy="0"; los=""; eqd=""
+	sn=""; regid=""; stats=""
+	if [ "$present" = "1" ]; then
+		state=$(read_one "$x/onu_state" "")
+		onuid=$(read_one "$x/onu_id" "")
+		sync=$(read_one "$x/xgtc_sync" "0")
+		phy=$(read_one "$x/phy_ready" "0")
+		los=$(read_one "$x/rx_los" "")
+		eqd=$(read_one "$x/eqd" "")
+		sn=$(read_one "$x/serial_number" "")
+		regid=$(read_one "$x/registration_id" "")
+		stats=$(read_one "$x/ploam_stats" "")
+		case "$state" in
+			O*) state_num="${state#O}" ;;
+		esac
+		is_uint "$state_num" || state_num=0
+		if [ -n "$stats" ]; then
+			ploam_rx=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^rx=//p' | head -n 1)
+			ploam_tx=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^tx=//p' | head -n 1)
+			ploam_err=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^tx_err=//p' | head -n 1)
+			sn_burst=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^sn_burst=//p' | head -n 1)
+			last_id=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^last_id=//p' | head -n 1)
+			last_seq=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^last_seq=//p' | head -n 1)
+			deact=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^deactivate=//p' | head -n 1)
+			rngto=$(printf '%s\n' "$stats" | tr ' ' '\n' | sed -n 's/^ranging_to=//p' | head -n 1)
+		fi
+	fi
+
+	raw=""
+	[ -r "$DBG_FILE" ] && raw=$(cat "$DBG_FILE" 2>/dev/null)
+
+	# GN28L95 live DDM (SFF-8472 A2h 0x60..0x69 on page 0), exposed by zx279131-pon as xpon/bosa_ddm
+	if [ "$present" = "1" ] && [ -r "$x/bosa_ddm" ]; then
+		ddm_line=$(cat "$x/bosa_ddm" 2>/dev/null | tr -d '\r\n')
+		for tok in $ddm_line; do
+			case "$tok" in
+				status=*) ddm_status="${tok#status=}" ;;
+				page=*) ddm_page="${tok#page=}" ;;
+				temp_raw=*) ddm_temp_raw="${tok#temp_raw=}" ;;
+				vcc_raw=*) ddm_vcc_raw="${tok#vcc_raw=}" ;;
+				bias_raw=*) ddm_bias_raw="${tok#bias_raw=}" ;;
+				tx_raw=*) ddm_tx_raw="${tok#tx_raw=}" ;;
+				rx_raw=*) ddm_rx_raw="${tok#rx_raw=}" ;;
+			esac
+		done
+	fi
+	if [ "$ddm_status" = "raw" ] && is_uint "$ddm_temp_raw" && is_uint "$ddm_vcc_raw" && \
+	   is_uint "$ddm_bias_raw" && is_uint "$ddm_tx_raw" && is_uint "$ddm_rx_raw"; then
+		opt_temp=$(awk -v r="$ddm_temp_raw" 'BEGIN { if (r >= 32768) r -= 65536; printf "%.2f", r / 256.0 }')
+		opt_vcc=$(awk -v r="$ddm_vcc_raw" 'BEGIN { printf "%.4f", r * 0.0001 }')
+		opt_tx_bias=$(awk -v r="$ddm_bias_raw" 'BEGIN { printf "%.3f", r * 0.002 }')
+		opt_tx_power=$(awk -v r="$ddm_tx_raw" 'BEGIN { if (r > 0) printf "%.2f", 10 * log(r * 0.0001) / log(10) }')
+		opt_rx_power=$(awk -v r="$ddm_rx_raw" 'BEGIN { if (r > 0) printf "%.2f", 10 * log(r * 0.0001) / log(10) }')
+	fi
+
+	par_sn=$(read_one "$SYS_MOD/parameters/sn" "")
+	par_regid=$(read_one "$SYS_MOD/parameters/regid" "")
+	par_auto=$(read_one "$SYS_MOD/parameters/autopoll" "")
+	par_bosa=$(read_one "$SYS_MOD/parameters/bosa" "")
+
+	if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+		statsfile="/sys/class/net/$dev/statistics"
+		rx_bytes=$(read_one "$statsfile/rx_bytes" "0")
+		tx_bytes=$(read_one "$statsfile/tx_bytes" "0")
+		rx_pkts=$(read_one "$statsfile/rx_packets" "0")
+		tx_pkts=$(read_one "$statsfile/tx_packets" "0")
+		rx_err=$(read_one "$statsfile/rx_errors" "0")
+		tx_err=$(read_one "$statsfile/tx_errors" "0")
+		rx_drop=$(read_one "$statsfile/rx_dropped" "0")
+		tx_drop=$(read_one "$statsfile/tx_dropped" "0")
+		operstate=$(read_one "/sys/class/net/$dev/operstate" "down")
+		carrier=$(read_one "/sys/class/net/$dev/carrier" "0")
+		mac=$(read_one "/sys/class/net/$dev/address" "-")
+		mtu=$(read_one "/sys/class/net/$dev/mtu" "0")
+	fi
+
+	hostname=$(read_one /proc/sys/kernel/hostname "OpenWrt")
+	kernel=$(uname -r 2>/dev/null || printf '%s' "-")
+	uptime=$(read_one /proc/uptime "0")
+	upsec="${uptime%%.*}"
+	model=$(cat /tmp/sysinfo/model 2>/dev/null | head -n 1)
+	if [ -z "$model" ] && [ -r /proc/device-tree/model ]; then
+		model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)
+	fi
+	[ -n "$model" ] || model="ZTE T60G (ZX279131)"
+	memtotal=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null | head -n 1)
+	memfree=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null | head -n 1)
+	[ -n "$memtotal" ] || memtotal=0
+	[ -n "$memfree" ] || memfree=0
+
+	# Derived / mapped status for the ZWRT schema
+	if [ "$present" = "1" ] && [ "$state" = "O5" ] && [ "$sync" = "1" ]; then
+		service_ready=1
+		backend_state="ready"
+	elif [ "$present" = "1" ]; then
+		backend_state="link"
+	else
+		backend_state="stopped"
+	fi
+	[ "$CFG_BOSA" = "1" ] && tx_en=1
+	if [ "$los" = "0" ]; then
+		opsd=1
+	fi
+	[ "$phy" = "1" ] && pll=1 && cdr=1
+	[ "$sync" = "1" ] && dsync=1
+	if [ -n "$sn" ] && [ ${#sn} -ge 4 ]; then
+		fac_vendor=$(printf '%s' "$sn" | cut -c1-4)
+	fi
+	fac_mac=$(read_one /sys/class/net/br-lan/address "")
+	[ -n "$fac_mac" ] || fac_mac=$(read_one /sys/class/net/eth0/address "")
+
+	if [ -d /etc/pon-calib ]; then
+		opt_calib_status="partition_present"
+	fi
+	if [ -f "$CALIB_FLAG" ]; then
+		calib_ok=1
+		opt_calib_status="applied"
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_boolean "loaded" "$loaded"
+	json_add_boolean "present" "$present"
+	json_add_string "dev" "${dev:-pon0}"
+
+	json_add_object "config"
+	json_add_string "enabled" "$CFG_ENABLED"
+	json_add_string "mode" "$CFG_MODE"
+	json_add_string "sn" "$CFG_SN"
+	json_add_string "regid" "$CFG_REGID"
+	json_add_string "serial_number" "$CFG_SN"
+	json_add_string "registration_id" "$CFG_REGID"
+	json_add_string "auto_calibrate" "$CFG_AUTO_CAL"
+	json_add_string "autopoll" "$CFG_AUTOPOLL"
+	json_add_string "bosa" "$CFG_BOSA"
+	json_close_object
+
+	json_add_object "driver"
+	json_add_boolean "present" "$present"
+	json_add_string "mode" "$CFG_MODE"
+	json_add_string "onu_state" "$state"
+	json_add_string "state" "$state"
+	jint "state_num" "$state_num" 0
+	json_add_string "onu_id" "$onuid"
+	json_add_string "xgtc_sync" "$sync"
+	json_add_string "phy_ready" "$phy"
+	json_add_string "rx_los" "$los"
+	json_add_string "eqd" "${eqd:--}"
+	json_add_string "sn" "$sn"
+	json_add_string "regid" "$regid"
+	json_add_string "loid" "$regid"
+	json_add_string "loid_auth_status" ""
+	jbool "service_ready" "$service_ready"
+	jbool "tx_enabled" "$tx_en"
+	jbool "bosa_opsd" "$opsd"
+	jbool "pll_locked" "$pll"
+	jbool "cdr_locked" "$cdr"
+	jbool "ds_synced" "$dsync"
+	jbool "keys_derived" 0
+	jbool "omci_mic_verified" 0
+	jint "ploam_rx_cnt" "$ploam_rx" 0
+	jint "ploam_tx_cnt" "$ploam_tx" 0
+	json_add_string "last_ploam_id" "${last_id:--}"
+	jint "omci_rx_cnt" 0 0
+	jint "omci_tx_cnt" 0 0
+	jint "ugem_omcc_tx_pkts" 0 0
+	jint "irq_cnt" 0 0
+	jint "key_ctrl_rx" 0 0
+	jint "key_report_tx" 0 0
+	jint "deactivate_cnt" "$deact" 0
+	jint "disable_sn_cnt" 0 0
+	jint "fifo_recoveries" 0 0
+	jint "o5_stall_recoveries" 0 0
+	json_add_string "serdes_sequence" "-"
+	json_add_string "init_stage" "$state"
+	json_add_string "pon_tag" "-"
+	json_add_string "omci_tx_mode" "-"
+	json_add_string "omci_ik_mode" "-"
+	json_add_object "ploam"
+	jint "rx" "$ploam_rx" 0
+	jint "tx" "$ploam_tx" 0
+	jint "tx_err" "$ploam_err" 0
+	jint "sn_burst" "$sn_burst" 0
+	json_add_string "last_id" "${last_id:--}"
+	jint "last_seq" "$last_seq" 0
+	jint "deactivate" "$deact" 0
+	jint "ranging_to" "$rngto" 0
+	json_close_object
+	json_add_object "params"
+	json_add_string "sn" "$par_sn"
+	json_add_string "regid" "$par_regid"
+	json_add_string "autopoll" "$par_auto"
+	json_add_string "bosa" "$par_bosa"
+	json_close_object
+	json_close_object
+
+	json_add_object "factory"
+	json_add_string "model" "ZTE T60G"
+	json_add_string "sn" ""
+	json_add_string "hw_ver" ""
+	json_add_string "vendor_id" "$fac_vendor"
+	json_add_string "vssn" ""
+	json_add_string "mac" "$fac_mac"
+	json_add_string "param_partition" "parameter tags"
+	jbool "has_loid_password" 0
+	json_close_object
+
+	json_add_object "pond"
+	json_add_string "protocol" "xgpon"
+	json_add_string "backend_state" "$backend_state"
+	json_add_string "authentication_meaning" "unreported"
+	jbool "enhanced_security" 0
+	jint "enhanced_security_state" 0 0
+	json_add_string "enhanced_security_mode" ""
+	jbool "msk_active" 0
+	json_add_string "active_alloc_id" "-"
+	json_add_string "active_gem_id" "-"
+	jint "tcont_count" 0 0
+	jint "gem_port_count" 0 0
+	jint "vlan_rule_count" 0 0
+	json_add_array "vlan_ids"
+	json_close_array
+	jint "parse_errors" 0 0
+	json_close_object
+
+	json_add_object "optical"
+	json_add_string "chip" "GN28L95"
+	json_add_string "i2c_bus" "0"
+	json_add_string "calib_partition" "/etc/pon-calib"
+	json_add_string "calib_status" "$opt_calib_status"
+	jbool "calib_busy" 0
+	json_add_string "a2_status" "$ddm_status"
+	json_add_string "a2_page" "$ddm_page"
+	json_add_string "temp_c" "$opt_temp"
+	json_add_string "vcc_v" "$opt_vcc"
+	json_add_string "tx_bias_ma" "$opt_tx_bias"
+	json_add_string "tx_power_dbm" "$opt_tx_power"
+	json_add_string "rx_power_dbm" "$opt_rx_power"
+	json_add_string "apd_lut_head" "-"
+	json_close_object
+
+	json_add_object "datapath"
+	json_add_array "candidates"
+	json_close_array
+	json_close_object
+
+	json_add_object "l2br"
+	jbool "ppu_armed" 0
+	jint "fdb_cache_used" 0 0
+	jint "fdb_hw_programmed" 0 0
+	jint "pon_sta_rx_pkts" 0 0
+	jint "pon_sta_tx_pkts" 0 0
+	json_add_array "slots"
+	json_close_array
+	json_close_object
+
+	json_add_object "netdevs"
+	json_add_object "pon"
+	json_add_string "name" "${dev:-pon0}"
+	json_add_boolean "present" "$present"
+	json_add_string "operstate" "$operstate"
+	jint "carrier" "$carrier" 0
+	jint "rx_packets" "$rx_pkts" 0
+	jint "rx_bytes" "$rx_bytes" 0
+	jint "tx_packets" "$tx_pkts" 0
+	jint "tx_bytes" "$tx_bytes" 0
+	json_close_object
+	json_add_array "vlans"
+	json_close_array
+	json_close_object
+
+	json_add_object "debug"
+	json_add_string "raw" "$raw"
+	json_close_object
+
+	json_add_object "netdev"
+	json_add_string "name" "${dev:-pon0}"
+	json_add_string "operstate" "$operstate"
+	json_add_string "carrier" "$carrier"
+	json_add_string "mac" "$mac"
+	json_add_string "mtu" "$mtu"
+	json_add_string "rx_bytes" "$rx_bytes"
+	json_add_string "tx_bytes" "$tx_bytes"
+	json_add_string "rx_packets" "$rx_pkts"
+	json_add_string "tx_packets" "$tx_pkts"
+	json_add_string "rx_errors" "$rx_err"
+	json_add_string "tx_errors" "$tx_err"
+	json_add_string "rx_dropped" "$rx_drop"
+	json_add_string "tx_dropped" "$tx_drop"
+	json_close_object
+
+	json_add_object "system"
+	json_add_string "hostname" "$hostname"
+	json_add_string "model" "$model"
+	json_add_string "kernel" "$kernel"
+	json_add_string "uptime" "$upsec"
+	json_add_string "mem_total_kb" "$memtotal"
+	json_add_string "mem_available_kb" "$memfree"
+	json_close_object
+	json_dump
+}
+
+events_json() {
+	local tmp="/tmp/t60g-pon-ev.$$" line
+	logread 2>/dev/null | grep -iE 'zx279131|zx131|t60g|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	[ -s "$tmp" ] || dmesg 2>/dev/null | grep -iE 'zx279131|zx131|t60g|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	json_init
+	json_add_boolean "ok" 1
+	json_add_array "lines"
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		json_add_string "" "$line"
+	done < "$tmp"
+	json_close_array
+	json_add_array "events"
+	local seq=1
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		json_add_object ""
+		json_add_int "sequence" "$seq"
+		json_add_string "kind" "log"
+		json_add_string "message" "$line"
+		json_close_object
+		seq=$((seq + 1))
+	done < "$tmp"
+	json_close_array
+	rm -f "$tmp"
+	json_dump
+}
+
+events_cmd() {
+	local tmp="/tmp/t60g-pon-ev.$$" line seq=1
+	logread 2>/dev/null | grep -iE 'zx279131|zx131|t60g|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	[ -s "$tmp" ] || dmesg 2>/dev/null | grep -iE 'zx279131|zx131|t60g|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	json_init
+	json_add_array "events"
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		json_add_object ""
+		json_add_int "sequence" "$seq"
+		json_add_string "kind" "log"
+		json_add_string "message" "$line"
+		json_close_object
+		seq=$((seq + 1))
+	done < "$tmp"
+	json_close_array
+	rm -f "$tmp"
+	json_dump
+}
+
+bind_context_json() {
+	local dev p
+	dev=$(find_dev 2>/dev/null || true)
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "pon_dev" "${dev:-pon0}"
+	json_add_boolean "iptv_installed" 0
+	json_add_array "dsa_reserved_vids"
+	json_close_array
+	json_add_int "max_l2_bridges" 4
+	json_add_string "br_lan_section" "lan"
+	json_add_array "br_lan_ports"
+	for p in lan1 lan2 lan3 lan4; do
+		[ -d "/sys/class/net/$p" ] && json_add_string "" "$p"
+	done
+	json_close_array
+	json_add_array "pulled_ports"
+	json_close_array
+	json_add_array "managed_bridges"
+	json_close_array
+	json_add_array "lan_pool"
+	json_close_array
+	json_add_object "wan"
+	json_add_boolean "exists" 0
+	json_add_boolean "auto" 1
+	json_add_string "device" ""
+	json_add_string "proto" ""
+	json_add_string "username" ""
+	json_add_boolean "has_password" 0
+	json_add_boolean "wan6_bound" 0
+	json_close_object
+	json_add_object "iptv"
+	json_add_boolean "installed" 0
+	json_add_boolean "enabled" 0
+	json_add_string "mode" ""
+	json_add_string "wan_dev" ""
+	json_add_string "vlan_id" ""
+	json_add_string "mcast_vlan" ""
+	json_add_array "br_iptv_ports"
+	json_close_array
+	json_close_object
+	json_dump
+}
+
+capture_omci_json() {
+	json_init
+	json_add_int "total_captured" 0
+	json_add_int "count" 0
+	json_add_array "frames"
+	json_close_array
+	json_dump
+}
+
+validate_sn_or_die() {
+	local s="$1" hex
+	[ -z "$s" ] && return 0
+	if printf '%s' "$s" | grep -Eq '^[0-9A-Fa-f]{16}$'; then
+		return 0
+	fi
+	if [ ${#s} -eq 12 ] && printf '%s' "$s" | grep -Eq '^[[:graph:]]{4}[0-9A-Fa-f]{8}$'; then
+		return 0
+	fi
+	die "SN 格式无效：需为 12 位（4 位厂商字符 + 8 位十六进制）或 16 位十六进制"
+}
+
+validate_regid_or_die() {
+	local r="$1" hex hlen
+	[ -z "$r" ] && return 0
+	if [ ${#r} -gt 36 ] && [ "${r#0x}" = "$r" ] && [ "${r#0X}" = "$r" ]; then
+		die "Registration ID / LOID 不能超过 36 个字符"
+	fi
+	case "$r" in
+		0x*|0X*)
+			hex="${r#0x}"; hex="${hex#0X}"; hlen=${#hex}
+			if [ "$hlen" -lt 2 ] || [ "$hlen" -gt 72 ] || [ $((hlen % 2)) -ne 0 ] || \
+			   ! printf '%s' "$hex" | grep -Eq '^[0-9A-Fa-f]+$'; then
+				die "0x 十六进制 Registration ID / LOID 需为 2~72 位偶数个十六进制字符"
+			fi
+			;;
+		*)
+			if printf '%s' "$r" | grep -q '[[:cntrl:]]'; then
+				die "Registration ID / LOID 含非法控制字符"
+			fi
+			;;
+	esac
+}
+
+apply_cmd() {
+	local dev x loaded live enabled_after need_reload=0 reloaded=0 changed=0
+	local live_sn live_regid live_auto live_bosa message
+
+	load_config
+	validate_sn_or_die "$CFG_SN"
+	validate_regid_or_die "$CFG_REGID"
+
+	loaded=0; [ -d "$SYS_MOD" ] && loaded=1
+	dev=$(find_dev 2>/dev/null || true)
+	x=""; [ -n "$dev" ] && x="/sys/class/net/$dev/xpon"
+	live=0
+	[ "$loaded" = "1" ] && [ -n "$x" ] && [ -d "$x" ] && live=1
+
+	# Keep legacy option names in sync for scripts that still read them.
+	[ -f /etc/config/pon ] || touch /etc/config/pon
+	[ -n "$(uci -q get pon.main 2>/dev/null || true)" ] || uci -q set pon.main=pon
+	uci -q set pon.main.sn="$CFG_SN"
+	uci -q set pon.main.regid="$CFG_REGID"
+	uci -q commit pon >/dev/null 2>&1 || true
+
+	if [ "$CFG_ENABLED" = "0" ]; then
+		if [ "$loaded" = "1" ]; then
+			[ -x /etc/init.d/zx279131-pon ] && /etc/init.d/zx279131-pon stop
+			reloaded=1
+		fi
+		message="PON 已禁用"
+	else
+		if [ "$loaded" != "1" ]; then
+			[ -x /etc/init.d/zx279131-pon ] || die "服务脚本不可用"
+			/etc/init.d/zx279131-pon start
+			sleep 1
+			reloaded=1
+			message="已按当前参数启动 PON 驱动"
+		elif [ "$live" = "1" ]; then
+			live_sn=$(read_one "$x/serial_number" "")
+			live_regid=$(read_one "$x/registration_id" "")
+			if [ "$CFG_SN" != "$live_sn" ]; then
+				if [ -n "$CFG_SN" ] && [ -w "$x/serial_number" ]; then
+					printf '%s\n' "$CFG_SN" > "$x/serial_number" || die "写入 serial_number 失败"
+					changed=1
+				else
+					need_reload=1
+				fi
+			fi
+			if [ "$CFG_REGID" != "$live_regid" ]; then
+				if [ -n "$CFG_REGID" ] && [ -w "$x/registration_id" ]; then
+					printf '%s\n' "$CFG_REGID" > "$x/registration_id" || die "写入 registration_id 失败"
+					changed=1
+				else
+					need_reload=1
+				fi
+			fi
+			live_auto=$(read_one "$SYS_MOD/parameters/autopoll" "$CFG_AUTOPOLL")
+			live_bosa=$(read_one "$SYS_MOD/parameters/bosa" "$CFG_BOSA")
+			[ "$live_auto" = "$CFG_AUTOPOLL" ] || need_reload=1
+			[ "$live_bosa" = "$CFG_BOSA" ] || need_reload=1
+			if [ "$need_reload" = "1" ]; then
+				[ -x /etc/init.d/zx279131-pon ] || die "服务脚本不可用"
+				/etc/init.d/zx279131-pon reload
+				sleep 1
+				reloaded=1
+				message="配置已保存并重新加载驱动"
+			elif [ "$changed" = "1" ]; then
+				[ -w "$x/restart" ] && printf '1\n' > "$x/restart" 2>/dev/null || true
+				message="配置已保存并即时生效"
+			else
+				message="配置已保存，驱动参数无变化"
+			fi
+		else
+			message="配置已保存"
+		fi
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_boolean "reloaded" "$reloaded"
+	json_add_string "message" "$message"
+	json_dump
+}
+
+restart_cmd() {
+	local dev x
+	dev=$(find_dev 2>/dev/null || true)
+	x=""; [ -n "$dev" ] && x="/sys/class/net/$dev/xpon"
+	if [ -n "$x" ] && [ -d "$x" ] && [ -w "$x/restart" ]; then
+		printf '1\n' > "$x/restart" || die "写入 restart 失败"
+		json_init; json_add_boolean "ok" 1
+		json_add_string "message" "已请求重新激活"
+		json_dump
+	else
+		[ -x /etc/init.d/zx279131-pon ] || die "驱动未加载且服务脚本不可用"
+		/etc/init.d/zx279131-pon reload
+		sleep 1
+		json_init; json_add_boolean "ok" 1
+		json_add_string "message" "已重新加载驱动并重新激活"
+		json_dump
+	fi
+}
+
+calibrate_cmd() {
+	if [ -x /usr/sbin/gn28l95-cal ] && [ -d /etc/pon-calib ]; then
+		/usr/sbin/gn28l95-cal loadbq /etc/pon-calib >/dev/null 2>&1 || die "GN28L95 校准加载失败"
+		touch "$CALIB_FLAG"
+		json_init; json_add_boolean "ok" 1
+		json_add_string "message" "GN28L95 BOSA 校准已加载"
+		json_dump
+	else
+		die "缺少 gn28l95-cal 或 /etc/pon-calib"
+	fi
+}
+
+stop_cmd() {
+	[ -x /etc/init.d/zx279131-pon ] || die "服务脚本不可用"
+	/etc/init.d/zx279131-pon stop
+	json_init; json_add_boolean "ok" 1
+	json_add_string "message" "PON 驱动已停止，激光器已关闭"
+	json_dump
+}
+
+kick_cmd() {
+	local dev x
+	dev=$(find_dev 2>/dev/null || true)
+	x=""; [ -n "$dev" ] && x="/sys/class/net/$dev/xpon"
+	[ -n "$x" ] && [ -d "$x" ] || die "T60G PON 驱动未加载"
+	[ -w "$x/kick" ] || die "kick 接口不可写"
+	printf '50\n' > "$x/kick" || die "写入 kick 失败"
+	json_init; json_add_boolean "ok" 1
+	json_add_string "message" "已提交 50 次轮询"
+	json_dump
+}
+
+reload_cmd() {
+	[ -x /etc/init.d/zx279131-pon ] || die "服务脚本不可用"
+	/etc/init.d/zx279131-pon reload
+	sleep 1
+	json_init; json_add_boolean "ok" 1
+	json_add_string "message" "驱动已重新加载"
+	json_dump
+}
+
+hw_regs_cmd() {
+	local dev x f v
+	[ -r "$DBG_FILE" ] && cat "$DBG_FILE"
+	dev=$(find_dev 2>/dev/null || true)
+	x=""; [ -n "$dev" ] && x="/sys/class/net/$dev/xpon"
+	if [ -n "$x" ] && [ -d "$x" ]; then
+		echo "--- sysfs ($x) ---"
+		for f in onu_state onu_id xgtc_sync phy_ready rx_los eqd serial_number registration_id ploam_stats; do
+			[ -r "$x/$f" ] || continue
+			v=$(cat "$x/$f" 2>/dev/null | tr -d '\r\n')
+			printf '%s: %s\n' "$f" "$v"
+		done
+	fi
+	if [ -d "$SYS_MOD/parameters" ]; then
+		echo "--- module parameters ---"
+		for f in sn regid autopoll bosa; do
+			[ -r "$SYS_MOD/parameters/$f" ] || continue
+			v=$(cat "$SYS_MOD/parameters/$f" 2>/dev/null | tr -d '\r\n')
+			printf '%s: %s\n' "$f" "$v"
+		done
+	fi
+}
+
+collect_debug_cmd() {
+	local dir="/tmp/t60g-pon-debug.$$" dev x size
+	mkdir -p "$dir" || die "无法创建临时目录"
+	dev=$(find_dev 2>/dev/null || true)
+	x=""; [ -n "$dev" ] && x="/sys/class/net/$dev/xpon"
+	status_json > "$dir/status.json" 2>&1 || true
+	events_json > "$dir/events.json" 2>&1 || true
+	hw_regs_cmd > "$dir/hw-regs.txt" 2>&1 || true
+	[ -r "$DBG_FILE" ] && cp "$DBG_FILE" "$dir/debugfs-status.txt" 2>/dev/null || true
+	if [ -n "$x" ] && [ -d "$x" ]; then
+		for f in onu_state onu_id xgtc_sync phy_ready rx_los serial_number registration_id eqd ploam_stats; do
+			[ -r "$x/$f" ] && printf '%s\n' "$(cat "$x/$f" 2>/dev/null)" > "$dir/sysfs-$f.txt"
+		done
+	fi
+	[ -r /etc/config/pon ] && cp /etc/config/pon "$dir/etc-config-pon.txt" 2>/dev/null || true
+	logread 2>/dev/null | tail -n 300 > "$dir/logread.txt" || true
+	dmesg 2>/dev/null | tail -n 300 > "$dir/dmesg.txt" || true
+	uname -a > "$dir/uname.txt" 2>&1 || true
+	cat /proc/uptime > "$dir/uptime.txt" 2>/dev/null || true
+	ip link show > "$dir/ip-link.txt" 2>&1 || true
+	lsmod > "$dir/lsmod.txt" 2>&1 || true
+	rm -f "$DEBUG_TAR"
+	tar -czf "$DEBUG_TAR" -C /tmp "t60g-pon-debug.$$" >/dev/null 2>&1 || die "打包诊断文件失败"
+	rm -rf "$dir"
+	size=$(wc -c < "$DEBUG_TAR" 2>/dev/null || printf '0')
+	json_init; json_add_boolean "ok" 1
+	json_add_string "path" "$DEBUG_TAR"
+	json_add_string "filename" "t60g-pon-debug.tar.gz"
+	json_add_int "size" "$size"
+	json_dump
+}
+
+find_mtd_num() {
+	awk -v pat="$1" 'tolower($0) ~ pat { if (match($0, /^mtd[0-9]+/)) { print substr($0, 4, RLENGTH - 4); exit } }' /proc/mtd 2>/dev/null
+}
+
+dump_mtd_cmd() {
+	local pat="$1" outfile="$2" fname="$3" num src size
+	num=$(find_mtd_num "$pat")
+	[ -n "$num" ] || die "未找到匹配的 MTD 分区：$pat"
+	src=""
+	[ -r "/dev/mtdblock$num" ] && src="/dev/mtdblock$num"
+	if [ -z "$src" ] && [ -r "/dev/mtd$num" ]; then
+		src="/dev/mtd$num"
+	fi
+	[ -n "$src" ] || die "MTD$num 设备节点不可用"
+	rm -f "$outfile"
+	dd if="$src" of="$outfile" bs=65536 >/dev/null 2>&1 || die "导出 MTD$num 失败"
+	[ -s "$outfile" ] || die "导出文件为空"
+	size=$(wc -c < "$outfile" 2>/dev/null || printf '0')
+	json_init; json_add_boolean "ok" 1
+	json_add_string "path" "$outfile"
+	json_add_string "filename" "$fname"
+	json_add_int "size" "$size"
+	json_dump
+}
+
+backup_param_cmd() {
+	dump_mtd_cmd "parameter tags|param" "/tmp/t60g-pon-mtd-param.bin" "t60g-pon-mtd-param.bin"
+}
+
+backup_calib_cmd() {
+	local num src size outfile="/tmp/t60g-pon-mtd-calib.bin" fname="t60g-pon-mtd-calib.bin"
+	num=$(find_mtd_num "calib")
+	if [ -z "$num" ]; then
+		num=$(find_mtd_num "usercfg")
+	fi
+	[ -n "$num" ] || die "未找到校准/用户配置 MTD 分区"
+	src=""
+	[ -r "/dev/mtdblock$num" ] && src="/dev/mtdblock$num"
+	if [ -z "$src" ] && [ -r "/dev/mtd$num" ]; then
+		src="/dev/mtd$num"
+	fi
+	[ -n "$src" ] || die "MTD$num 设备节点不可用"
+	rm -f "$outfile"
+	dd if="$src" of="$outfile" bs=65536 >/dev/null 2>&1 || die "导出 MTD$num 失败"
+	[ -s "$outfile" ] || die "导出文件为空"
+	size=$(wc -c < "$outfile" 2>/dev/null || printf '0')
+	json_init; json_add_boolean "ok" 1
+	json_add_string "path" "$outfile"
+	json_add_string "filename" "$fname"
+	json_add_int "size" "$size"
+	json_dump
+}
+
+sync_factory_cmd() {
+	die "T60G 暂不支持自动解析出厂 MTD 中的 SN，请在参数页手动填写"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+	status-json) status_json ;;
+	events-json) events_json ;;
+	events) events_cmd ;;
+	bind-context) bind_context_json ;;
+	capture-omci-json) capture_omci_json ;;
+	hw-regs) hw_regs_cmd ;;
+	apply) apply_cmd ;;
+	restart|register) restart_cmd ;;
+	calibrate) calibrate_cmd ;;
+	stop) stop_cmd ;;
+	kick) kick_cmd ;;
+	reload|reinit) reload_cmd ;;
+	collect-debug) collect_debug_cmd ;;
+	backup-param) backup_param_cmd ;;
+	backup-calib) backup_calib_cmd ;;
+	sync-factory) sync_factory_cmd ;;
+	bind-wan|bind-iptv|bind-bridge|unbind-bridge)
+		rm -f "$BIND_REQ_FILE" 2>/dev/null || true
+		die "T60G 当前驱动尚未实现 WAN/IPTV/L2 桥绑定操作" ;;
+	*) die "未知命令: $cmd" ;;
+esac

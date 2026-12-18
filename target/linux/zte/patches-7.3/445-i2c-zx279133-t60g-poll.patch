@@ -1,0 +1,158 @@
+--- a/drivers/i2c/busses/i2c-zx279133.c
++++ b/drivers/i2c/busses/i2c-zx279133.c
+@@ -98,8 +98,8 @@
+ 	if (i2c->rstc)
+ 		reset_control_reset(i2c->rstc);
+ 
+-	writel(ZX279133_CMD_MASTER | ZX279133_CMD_IRQ_ENABLE,
+-	       i2c->base + ZX279133_I2C_CMD);
++	/* poll-based: never assert the controller IRQ */
++	writel(ZX279133_CMD_MASTER, i2c->base + ZX279133_I2C_CMD);
+ 
+ 	rate = clk_get_rate(i2c->wclk);
+ 	div = rate / (i2c->bus_freq_hz * 4U);
+@@ -185,11 +185,10 @@
+ static void zx279133_i2c_recover(struct zx279133_i2c *i2c)
+ {
+ 	writel(ZX279133_CMD_MASTER, i2c->base + ZX279133_I2C_CMD);
+-	synchronize_irq(i2c->irq);
+ 	zx279133_i2c_hw_init(i2c);
+ }
+ 
+-static irqreturn_t zx279133_i2c_isr(int irq, void *dev_id)
++static __maybe_unused irqreturn_t zx279133_i2c_isr(int irq, void *dev_id)
+ {
+ 	struct zx279133_i2c *i2c = dev_id;
+ 	u32 stat = readl(i2c->base + ZX279133_I2C_STAT);
+@@ -224,6 +223,52 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * Poll-based completion (GIC SPI 43 on ZX279131 fires spurious and the core
++ * disables the line, so don't rely on the IRQ).  Mirrors the ISR logic.
++ */
++static int zx279133_i2c_wait_done(struct zx279133_i2c *i2c)
++{
++	unsigned long deadline = jiffies + ZX279133_I2C_XFER_TIMEOUT;
++
++	for (;;) {
++		u32 stat = readl(i2c->base + ZX279133_I2C_STAT);
++
++		/* bit6 (0x40) is stuck-high on ZX279131; ignore it */
++		if (stat & (ZX279133_STAT_ACK_MASK & ~0x40U)) {
++			u32 clear = (stat & ZX279133_STAT_ACK_MASK) |
++				    ZX279133_STAT_INT_CLR;
++
++			if (printk_ratelimit())
++				pr_info("zx-i2c: stat=%#x cmd=%#x\n", stat,
++					readl(i2c->base + ZX279133_I2C_CMD));
++
++			if (stat & ZX279133_STAT_ERR_MASK) {
++				u32 cmd = readl(i2c->base + ZX279133_I2C_CMD);
++
++				writel(cmd & ~ZX279133_CMD_START,
++				       i2c->base + ZX279133_I2C_CMD);
++			}
++			writel(clear, i2c->base + ZX279133_I2C_STAT);
++
++			if (stat & ZX279133_STAT_ERR_DEVICE)
++				return -ENXIO;
++			if (stat & ZX279133_STAT_ERR_DATA)
++				return -EIO;
++			if (stat & ZX279133_STAT_TIME_OUT)
++				return -EBUSY;
++			if (stat & ZX279133_STAT_TRANS_DONE)
++				return 0;
++			return -EIO;
++		}
++		if (time_after(jiffies, deadline)) {
++			pr_info("zx-i2c: timeout stat=%#x\n", stat);
++			return -ETIMEDOUT;
++		}
++		usleep_range(20, 50);
++	}
++}
++
+ static int zx279133_i2c_xfer_read(struct zx279133_i2c *i2c, struct i2c_msg *msg)
+ {
+ 	u8 *buf = msg->buf;
+@@ -243,11 +288,14 @@
+ 		writel(chunk - 1U, i2c->base + ZX279133_I2C_RDCONF);
+ 		zx279133_i2c_start_ctrl(i2c, true);
+ 
+-		time_left = wait_for_completion_timeout(&i2c->done,
+-							ZX279133_I2C_XFER_TIMEOUT);
++		time_left = 1;
++		{
++			int __r = zx279133_i2c_wait_done(i2c);
++			if (__r) { i2c->msg_err = __r; time_left = 0; }
++		}
+ 		if (!time_left) {
+ 			zx279133_i2c_recover(i2c);
+-			return -ETIMEDOUT;
++			return i2c->msg_err;
+ 		}
+ 
+ 		if (i2c->msg_err)
+@@ -311,14 +359,15 @@
+ 			usleep_range(50, 100);
+ 	}
+ 
+-	time_left = wait_for_completion_timeout(&i2c->done,
+-						ZX279133_I2C_XFER_TIMEOUT);
+-	if (!time_left) {
+-		zx279133_i2c_recover(i2c);
+-		return -ETIMEDOUT;
+-	}
+-
+-	return i2c->msg_err;
++	time_left = 1;
++	{
++		int __r = zx279133_i2c_wait_done(i2c);
++		if (__r) {
++			zx279133_i2c_recover(i2c);
++			return __r;
++		}
++	}
++	return 0;
+ }
+ 
+ static int zx279133_i2c_xfer_quick(struct zx279133_i2c *i2c,
+@@ -333,14 +382,15 @@
+ 	i2c->msg_err = 0;
+ 
+ 	zx279133_i2c_start_ctrl(i2c, is_read);
+-	time_left = wait_for_completion_timeout(&i2c->done,
+-						ZX279133_I2C_XFER_TIMEOUT);
+-	if (!time_left) {
+-		zx279133_i2c_recover(i2c);
+-		return -ETIMEDOUT;
+-	}
+-
+-	return i2c->msg_err;
++	time_left = 1;
++	{
++		int __r = zx279133_i2c_wait_done(i2c);
++		if (__r) {
++			zx279133_i2c_recover(i2c);
++			return __r;
++		}
++	}
++	return 0;
+ }
+ 
+ static int zx279133_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
+@@ -432,10 +482,8 @@
+ 	init_completion(&i2c->done);
+ 	zx279133_i2c_hw_init(i2c);
+ 
+-	ret = devm_request_irq(dev, irq, zx279133_i2c_isr, 0,
+-			       dev_name(dev), i2c);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to request irq %d\n", irq);
++	/* poll-based: don't request the (spurious on ZX279131) IRQ */
++	(void)irq;
+ 
+ 	ret = devm_add_action_or_reset(dev, zx279133_i2c_disable_irq, i2c);
+ 	if (ret)

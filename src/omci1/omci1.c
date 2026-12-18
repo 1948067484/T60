@@ -15,6 +15,9 @@
 #include <linux/gfp.h>
 #include <asm/barrier.h>
 #include <asm/memory.h>
+#include <linux/etherdevice.h>
+#include <linux/netdevice.h>
+#include <linux/skbuff.h>
 
 #include "cmac.inc"
 
@@ -34,6 +37,32 @@ static void *tx0_ring;
 static phys_addr_t rx_ring_phys, pool_phys, tx0_phys;
 static u32 seen_w2[RX_DESC_PER_Q];
 static u32 tx0_prod;
+static DEFINE_SPINLOCK(omci_tx_lock);
+static DEFINE_SPINLOCK(omci_bmu_lock);
+
+/* Exported by zx279131-pon (new44+) for the GEM data path */
+extern int zx279131_pon_register_tx(void (*fn)(struct sk_buff *skb));
+extern int zx279131_pon_ensure_tcont(u16 alloc_id);
+extern int zx279131_pon_find_tcont_slot(u16 alloc_id);
+extern int zx279131_pon_first_data_tcont(void);
+extern int zx279131_pon_add_gem(u16 gemid, bool up, bool down);
+extern int zx279131_pon_del_gem(u16 gemid);
+extern int zx279131_pon_register_omci_rx(void (*fn)(const void *data, u32 len,
+						    u32 w0, u32 w1, u32 w3));
+
+struct dp_entry {
+	u16 gemid;
+	u16 alloc_id;
+	u16 tcont_slot;
+	u8 valid;
+};
+static struct dp_entry dp_tbl[32];
+static unsigned int datagem;
+module_param(datagem, uint, 0444);
+static unsigned int dataprio = 0;
+module_param(dataprio, uint, 0444);
+static u32 data_tx_cnt, data_tx_err;
+
 static struct delayed_work omci_work;
 static int running;
 static int rx_cnt, tx_cnt, mic_ok_cnt, mic_bad_cnt;
@@ -83,8 +112,8 @@ static int idm_order = 9;
 
 /* Derived OMCI integrity key (status omci=...), used only by this probe module */
 static u8 probe_omci_key[16] = {
-	0, 0, 0, 0, 0, 0, 0, 0,
-	0, 0, 0, 0, 0, 0, 0, 0,
+	0x1e, 0x7b, 0xf8, 0x7f, 0x36, 0xff, 0x83, 0xb3,
+	0x2f, 0x31, 0x0b, 0x26, 0x1c, 0x6a, 0xec, 0x47,
 };
 static char *omcikey;
 module_param(omcikey, charp, 0444);
@@ -152,7 +181,7 @@ static void clean_range(void *p, size_t len)
 	dsb_sy();
 }
 
-static int bmu_alloc_bp(void)
+static int bmu_alloc_bp_locked(void)
 {
 	u32 avail, v;
 	int i;
@@ -164,7 +193,7 @@ static int bmu_alloc_bp(void)
 	for (i = 0; i < 2000; i++) {
 		if (!(readl(pp + 0x10014) & 1))
 			break;
-		usleep_range(1, 2);
+		udelay(1);
 	}
 	if (i == 2000) {
 		pr_err("omci1: bmu alloc timeout\n");
@@ -177,6 +206,17 @@ static int bmu_alloc_bp(void)
 		return -ENOSPC;
 	}
 	return (int)(v & 0xffff);
+}
+
+static int bmu_alloc_bp(void)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&omci_bmu_lock, flags);
+	ret = bmu_alloc_bp_locked();
+	spin_unlock_irqrestore(&omci_bmu_lock, flags);
+	return ret;
 }
 
 static int idm_init(void)
@@ -425,10 +465,17 @@ static int send_omci_pdu(const u8 pdu[44])
 	d.ctrl = ctrl;
 	d.dw2 = 0;
 	d.dw3 = 4;
-	dptr = (char *)tx0_ring + (tx0_prod & (TX0_DESC_PER_Q - 1)) * TXDESC_SZ;
-	memcpy(dptr, &d, sizeof(d));
-	clean_range(dptr, sizeof(d));
-	tx0_prod++;
+	{
+		unsigned long __flags;
+
+		spin_lock_irqsave(&omci_tx_lock, __flags);
+		dptr = (char *)tx0_ring +
+		       (tx0_prod & (TX0_DESC_PER_Q - 1)) * TXDESC_SZ;
+		memcpy(dptr, &d, sizeof(d));
+		clean_range(dptr, sizeof(d));
+		tx0_prod++;
+		spin_unlock_irqrestore(&omci_tx_lock, __flags);
+	}
 	dsb_st();
 
 	i = readl(pp + 0x181fc);
@@ -480,6 +527,112 @@ static int send_omci_pdu(const u8 pdu[44])
 		done_b, other_b, st_b, readl(pp + 0x18054), readl(pp + 0x18064), readl(pp + 0x18068), raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
 	tx_cnt++;
 	return 0;
+}
+
+static void omci1_tx_data(struct sk_buff *skb)
+{
+	struct tx_desc d;
+	void *dptr, *bufptr;
+	u32 len = skb->len;
+	u16 gemid = 0, alloc_id = 0;
+	int slot = -1, bp, i, prio;
+	u32 w1, ctrl;
+	unsigned long flags;
+	dma_addr_t unused;
+
+	if (!tx0_ring || !pool || !pp || !pp) {
+		dev_kfree_skb_any(skb);
+		data_tx_err++;
+		return;
+	}
+	if (len < 14 || len > 2000) {
+		data_tx_err++;
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	spin_lock_irqsave(&omci_tx_lock, flags);
+	if (datagem) {
+		gemid = (u16)datagem;
+		alloc_id = 0;
+		slot = zx279131_pon_first_data_tcont();
+	} else {
+		for (i = 0; i < 32; i++) {
+			if (dp_tbl[i].valid) {
+				gemid = dp_tbl[i].gemid;
+				alloc_id = dp_tbl[i].alloc_id;
+				slot = dp_tbl[i].tcont_slot;
+				break;
+			}
+		}
+	}
+	if (slot < 0 && alloc_id)
+		slot = zx279131_pon_find_tcont_slot(alloc_id);
+	if (slot < 0)
+		slot = zx279131_pon_first_data_tcont();
+	if (!gemid || slot < 0) {
+		spin_unlock_irqrestore(&omci_tx_lock, flags);
+		data_tx_err++;
+		if (data_tx_err <= 8)
+			pr_info("omci1: data tx no path len=%u gem=%u slot=%d\n",
+				len, gemid, slot);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+
+	bp = bmu_alloc_bp();
+	if (bp < 0 || bp > 0x2fff) {
+		spin_unlock_irqrestore(&omci_tx_lock, flags);
+		data_tx_err++;
+		if (data_tx_err <= 8)
+			pr_info("omci1: data tx no bp err=%d\n", bp);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	bufptr = (char *)pool + (phys_addr_t)bp * 0x800 + 0x10;
+	if (skb_copy_bits(skb, 0, bufptr, len) < 0) {
+		spin_unlock_irqrestore(&omci_tx_lock, flags);
+		data_tx_err++;
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	if (len < 64) {
+		memset((char *)bufptr + len, 0, 64 - len);
+		clean_range((char *)pool + (phys_addr_t)bp * 0x800, 0x10 + 64);
+	} else {
+		clean_range((char *)pool + (phys_addr_t)bp * 0x800, 0x10 + len);
+	}
+
+	prio = dataprio ? (int)dataprio : ((int)skb->priority & 7);
+	w1 = ((((u32)slot & 0xff) << 3 | ((u32)prio & 7)) & 0xff) << 22;
+	if (is_broadcast_ether_addr(skb->data))
+		w1 |= 0x40000000u;
+	else if (skb->data[0] & 1)
+		w1 |= 0x80000000u;
+
+	memset(&d, 0, sizeof(d));
+	d.dw0 = 0x00008000ULL | ((u64)w1 << 32);
+	d.bp = (((u32)bp & 0xffff) << 16) | (gemid & 0xffff);
+	ctrl = ((len & 0x7fff) << 15) | 0x20002021u;
+	d.ctrl = ctrl;
+	d.dw2 = 0;
+	d.dw3 = 4;
+	dptr = (char *)tx0_ring +
+	       (tx0_prod & (TX0_DESC_PER_Q - 1)) * TXDESC_SZ;
+	memcpy(dptr, &d, sizeof(d));
+	clean_range(dptr, sizeof(d));
+	tx0_prod++;
+	spin_unlock_irqrestore(&omci_tx_lock, flags);
+
+	dsb_st();
+	writel(1, pp + 0x18054);
+	data_tx_cnt++;
+	if (data_tx_cnt <= 16 || (data_tx_cnt & 0x3ff) == 0)
+		pr_info("omci1: data tx #%u len=%u gem=%u slot=%d prio=%d bp=%d prod=%u w1=%08x ctrl=%08x\n",
+			data_tx_cnt, len, gemid, slot, prio, bp, tx0_prod, w1,
+			ctrl);
+	(void)unused;
+	dev_kfree_skb_any(skb);
 }
 
 static void resp_attr(u8 **pp, u8 *lim, const void *src, size_t len)
@@ -568,7 +721,7 @@ static const struct upload_rec upload_recs[] = {
 	{ 2, 0x0000, 0x8000, 1, { 0x00 } },
 	{ 256, 0x0000, 0xe000, 26, { 0x46,0x48,0x54,0x54,0x54,0x36,0x30,0x47,0x5f,0x56,0x37,0x2e,0x33,0x2e,0x37,0x00,0x00,0x00,0x46,0x48,0x54,0x54,0x00,0x00,0x00,0x00 } },
 	{ 256, 0x0000, 0x1f80, 6, { 0x02,0x00,0x00,0x00,0x00,0x00 } },
-	{ 256, 0x0000, 0x0040, 24, { 0x30,0x35,0x31,0x32,0x30,0x32,0x37,0x33,0x31,0x30,0x33,0x35,0x38,0x36,0x39,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
+	{ 256, 0x0000, 0x0040, 24, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 	{ 256, 0x0000, 0x0038, 15, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x03 } },
 	{ 257, 0x0000, 0xf800, 25, { 0x46,0x48,0x54,0x54,0x2d,0x54,0x36,0x30,0x47,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x01,0x01 } },
 	{ 257, 0x0000, 0x07fc, 17, { 0x00,0x40,0x08,0x01,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x7f,0x05,0x00,0x33,0x00,0x01 } },
@@ -685,10 +838,10 @@ static const struct upload_rec upload_recs[] = {
 	{ 131, 0x0000, 0x2000, 14, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 	{ 131, 0x0000, 0x1000, 14, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 	{ 65529, 0x0000, 0x8000, 4, { 0x00,0x43,0x54,0x43 } },
-	{ 65529, 0x0000, 0x4000, 24, { 0x30,0x35,0x31,0x32,0x30,0x32,0x37,0x33,0x31,0x30,0x33,0x35,0x38,0x36,0x39,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
+	{ 65529, 0x0000, 0x4000, 24, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 	{ 65529, 0x0000, 0x3000, 17, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 	{ 65530, 0x0000, 0x8000, 4, { 0x00,0x43,0x54,0x43 } },
-	{ 65530, 0x0000, 0x4000, 24, { 0x30,0x35,0x31,0x32,0x30,0x32,0x37,0x33,0x31,0x30,0x33,0x35,0x38,0x36,0x39,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
+	{ 65530, 0x0000, 0x4000, 24, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 	{ 65530, 0x0000, 0x3000, 13, { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
 };
 #define UPLOAD_REC_COUNT (sizeof(upload_recs)/sizeof(upload_recs[0]))
@@ -764,6 +917,102 @@ static void mib_del(u16 cls, u16 ent)
 		memset(e, 0, sizeof(*e));
 }
 
+static u16 mib_get_be16(const struct mib_ent *e, int attr)
+{
+	if (!e || attr < 1 || attr > 16 || e->vlen[attr - 1] < 2)
+		return 0;
+	return ((u16)e->val[attr - 1][0] << 8) | e->val[attr - 1][1];
+}
+
+static void mib_apply_hw(void)
+{
+	struct dp_entry newdp[32];
+	struct dp_entry olddp[32];
+	unsigned long flags;
+	int i, ndp = 0, oldn, first_alloc = 0;
+
+	/* T-CONT: ME 262 attr 1 = Alloc-ID */
+	for (i = 0; i < MAX_MIB_ENT; i++) {
+		struct mib_ent *e = &mib_tbl[i];
+		u16 alloc;
+
+		if (!e->used || e->cls != 262)
+			continue;
+		alloc = mib_get_be16(e, 1);
+		if (alloc) {
+			int slot = zx279131_pon_ensure_tcont(alloc);
+
+			pr_info("omci1: hw T-CONT inst=%u alloc=%u slot=%d\n",
+				e->ent, alloc, slot);
+			if (!first_alloc)
+				first_alloc = alloc;
+		}
+	}
+
+	memset(newdp, 0, sizeof(newdp));
+	/* GEM ports: ME 268 attr1 = GEM Port-ID, attr2 = Port-ID */
+	for (i = 0; i < MAX_MIB_ENT && ndp < 32; i++) {
+		struct mib_ent *e = &mib_tbl[i];
+		u16 gem, portid, alloc = 0;
+		int slot = -1;
+		struct mib_ent *t;
+
+		if (!e->used || e->cls != 268)
+			continue;
+		gem = mib_get_be16(e, 1);
+		portid = mib_get_be16(e, 2);
+		if (!gem || gem == 0x3ff || gem == 0x3fe || gem == 0xffff)
+			continue;
+
+		/* Port-ID normally references the T-CONT ME instance. */
+		t = mib_find(262, portid);
+		if (t)
+			alloc = mib_get_be16(t, 1);
+		if (!alloc && zx279131_pon_find_tcont_slot(portid) >= 0)
+			alloc = portid;
+		if (!alloc)
+			alloc = first_alloc;
+		if (alloc) {
+			slot = zx279131_pon_ensure_tcont(alloc);
+			if (slot < 0)
+				slot = zx279131_pon_find_tcont_slot(alloc);
+		}
+		if (slot < 0)
+			slot = zx279131_pon_first_data_tcont();
+		zx279131_pon_add_gem(gem, true, true);
+		newdp[ndp].gemid = gem;
+		newdp[ndp].alloc_id = alloc;
+		newdp[ndp].tcont_slot = slot > 0 ? (u16)slot : 0;
+		newdp[ndp].valid = 1;
+		ndp++;
+		pr_info("omci1: hw GEM inst=%u gem=%u port=%u -> alloc=%u slot=%d\n",
+			e->ent, gem, portid, alloc, slot);
+	}
+
+	spin_lock_irqsave(&omci_tx_lock, flags);
+	memcpy(olddp, dp_tbl, sizeof(olddp));
+	oldn = 0;
+	for (i = 0; i < 32; i++)
+		if (dp_tbl[i].valid)
+			oldn++;
+	memcpy(dp_tbl, newdp, sizeof(dp_tbl));
+	spin_unlock_irqrestore(&omci_tx_lock, flags);
+
+	for (i = 0; i < 32; i++) {
+		int j, found = 0;
+
+		if (!olddp[i].valid)
+			continue;
+		for (j = 0; j < ndp; j++)
+			if (newdp[j].valid && newdp[j].gemid == olddp[i].gemid)
+				found = 1;
+		if (!found)
+			zx279131_pon_del_gem(olddp[i].gemid);
+	}
+	if (oldn != ndp || ndp)
+		pr_info("omci1: data path entries %d -> %d\n", oldn, ndp);
+}
+
 static bool me_default_exists(u16 cls, u16 ent)
 {
 	if ((cls == 2 || cls == 256 || cls == 257 || cls == 131 || cls == 65529 || cls == 65530) && ent == 0)
@@ -808,11 +1057,12 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 	if (mic_ok && dev == 0x0a && len == 48 && (type == 0x49 || type == 0x4f)) {
 		u8 resp[44];
 		bool is_get = (type == 0x49);
-		static const u8 ver14[14] = "T60G_V7.3.7";
+		static const u8 hwver14[14] = "V2.0";
+		static const u8 swver14[14] = "V6.0.10P1N1";
 		static const u8 loid24[24] = "0000000000000000";
-		static const u8 equip20[20] = "FHTT-T60G";
+		static const u8 equip20[20] = "G7615AV5";
 		static const u8 opid4[4] = { 0x00, 'C', 'T', 'C' };
-		u8 sn8[8] = { 'F', 'H', 'T', 'T', 0x00, 0x00, 0x00, 0x00 };
+		u8 sn8[8] = { 'Z', 'T', 'E', 'G', 0x00, 0x00, 0x00, 0x00 };
 
 		memset(resp, 0, sizeof(resp));
 		resp[0] = frame[0];
@@ -840,8 +1090,8 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 					continue;
 				if (mecls == 0x0100 && inst == 0) {
 					/* ONU-G: follow zte-pon-tools omci_mib.c defaults */
-					if (attr == 1) resp_attr(&p, lim, "FHTT", 4);
-					else if (attr == 2) resp_attr(&p, lim, ver14, sizeof(ver14));
+					if (attr == 1) resp_attr(&p, lim, "ZTEG", 4);
+					else if (attr == 2) resp_attr(&p, lim, hwver14, sizeof(hwver14));
 					else if (attr == 3) resp_attr(&p, lim, sn8, sizeof(sn8));
 					else if (attr == 4) { u8 v = 2; resp_attr(&p, lim, &v, 1); }
 					else if (attr >= 5 && attr <= 9) resp_attr(&p, lim, NULL, 1);
@@ -853,7 +1103,7 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 				} else if (mecls == 0x0007 && (inst == 0 || inst == 1)) {
 					/* Software image: version(14), committed, active, valid */
 					if (attr == 1) {
-						resp_attr(&p, lim, ver14, sizeof(ver14));
+						resp_attr(&p, lim, swver14, sizeof(swver14));
 					} else if (attr >= 2 && attr <= 4) {
 						u8 v = (attr == 4) ? 1 : (inst == 0 ? 1 : 0);
 						resp_attr(&p, lim, &v, 1);
@@ -863,7 +1113,7 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 				} else if (mecls == 0x0101 && inst == 0) {
 					/* ONU2-G defaults from stock MIB */
 					if (attr == 1) resp_attr(&p, lim, equip20, sizeof(equip20));
-					else if (attr == 2) { u8 v = 1; resp_attr(&p, lim, &v, 1); }
+					else if (attr == 2) { u8 v = 0xb4; resp_attr(&p, lim, &v, 1); }
 					else if (attr == 3) { u8 v[2] = { 0x00, 0x01 }; resp_attr(&p, lim, v, 2); }
 					else if (attr == 4) { u8 v = 1; resp_attr(&p, lim, &v, 1); }
 					else if (attr == 5) { u8 v = 1; resp_attr(&p, lim, &v, 1); }
@@ -1013,6 +1263,8 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 		} else if (type == 0x46) {
 			mib_del(mcls, minst);
 		}
+		if (mcls == 262 || mcls == 268)
+			mib_apply_hw();
 
 		memset(resp, 0, sizeof(resp));
 		resp[0] = frame[0];
@@ -1051,6 +1303,8 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 				q += alen;
 				rem -= alen;
 			}
+			if (mcls == 262 || mcls == 268)
+				mib_apply_hw();
 		}
 
 		memset(resp, 0, sizeof(resp));
@@ -1113,6 +1367,65 @@ static void handle_omci_frame(const u8 *frame, u32 len, u32 slot)
 		pr_info("omci1: extended OMCI type=%02x tid=%04x len=%u\n",
 			type, tid, len);
 	}
+}
+
+/* q15 (OMCI) frames arrive from eth NAPI via this callback */
+struct omci_rx_node {
+	struct omci_rx_node *next;
+	u32 len;
+	u8 data[];
+};
+static struct omci_rx_node *omci_rx_head, *omci_rx_tail;
+static DEFINE_SPINLOCK(omci_rx_lock);
+static int cb_rx_cnt;
+
+static void omci_rx_work_fn(struct work_struct *w)
+{
+	while (1) {
+		struct omci_rx_node *n;
+		unsigned long flags;
+
+		spin_lock_irqsave(&omci_rx_lock, flags);
+		n = omci_rx_head;
+		if (n) {
+			omci_rx_head = n->next;
+			if (!omci_rx_head)
+				omci_rx_tail = NULL;
+		}
+		spin_unlock_irqrestore(&omci_rx_lock, flags);
+		if (!n)
+			break;
+		handle_omci_frame(n->data, n->len, 15);
+		kfree(n);
+	}
+}
+static DECLARE_WORK(omci_rx_work, omci_rx_work_fn);
+
+static void omci1_pon_rx_cb(const void *data, u32 len, u32 w0, u32 w1, u32 w3)
+{
+	const u8 *p = data;
+	struct omci_rx_node *n;
+	unsigned long flags;
+
+	if (len < 4 || len > 0x7e0)
+		return;
+	if (p[3] != 0x0a && p[3] != 0x0b)
+		return;
+	n = kmalloc(sizeof(*n) + len, GFP_ATOMIC);
+	if (!n)
+		return;
+	n->next = NULL;
+	n->len = len;
+	memcpy(n->data, p, len);
+	spin_lock_irqsave(&omci_rx_lock, flags);
+	if (omci_rx_tail)
+		omci_rx_tail->next = n;
+	else
+		omci_rx_head = n;
+	omci_rx_tail = n;
+	cb_rx_cnt++;
+	spin_unlock_irqrestore(&omci_rx_lock, flags);
+	schedule_work(&omci_rx_work);
 }
 
 static void omci_scan(bool prefill)
@@ -1281,7 +1594,8 @@ static int __init omci1_init(void)
 		tx0_prod = readl(pp + 0x1805c) & (TX0_DESC_PER_Q - 1);
 	pr_info("omci1: tx0_prod init=%u fixregs=%u mode=%u clearerr=%u forcekick=%u testmode=%u\n",
 		tx0_prod, fixregs, mode, clearerr, forcekick, testmode);
-	omci_scan(true);
+	pr_info("omci1: cb mode, register omci rx hook ret=%d\n",
+		zx279131_pon_register_omci_rx(omci1_pon_rx_cb));
 	if (mode == 8 || mode == 9) {
 		int iret = idm_init();
 
@@ -1295,17 +1609,24 @@ static int __init omci1_init(void)
 		pr_info("omci1: testmode send one dummy response\n");
 		send_omci_pdu(dummy);
 	}
+	{
+		int ret = zx279131_pon_register_tx(omci1_tx_data);
+
+		pr_info("omci1: register tx cb ret=%d\n", ret);
+	}
 	running = 1;
-	INIT_DELAYED_WORK(&omci_work, omci_work_fn);
-	schedule_delayed_work(&omci_work, msecs_to_jiffies(poll_ms));
-	pr_info("omci1: loaded poll_ms=%u txpad=%u\n", poll_ms, txpad);
+	pr_info("omci1: loaded poll_ms=%u txpad=%u datagem=%u\n",
+		poll_ms, txpad, datagem);
 	return 0;
 }
 
 static void __exit omci1_exit(void)
 {
 	running = 0;
-	cancel_delayed_work_sync(&omci_work);
+	zx279131_pon_register_omci_rx(NULL);
+	zx279131_pon_register_tx(NULL);
+	cancel_work_sync(&omci_rx_work);
+	pr_info("omci1: cb_rx_total=%d\n", cb_rx_cnt);
 	pr_info("omci1: unloaded rx=%d tx=%d mic_ok=%d mic_bad=%d\n",
 		rx_cnt, tx_cnt, mic_ok_cnt, mic_bad_cnt);
 	if (nppt) {

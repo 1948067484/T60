@@ -39,6 +39,7 @@
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/slab.h>
+#include <linux/skbuff.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/debugfs.h>
@@ -270,6 +271,35 @@ struct zx279131_pon {
 };
 
 static struct zx279131_pon *g_pon;
+
+/* PON GEM data path bookkeeping (filled by omci1 MIB handler) */
+struct zx131_data_gem {
+	u16 gemid;
+	u8 idx;
+	bool up;
+	bool down;
+};
+static DEFINE_SPINLOCK(zx131_data_lock);
+static struct zx131_data_gem zx131_data_gems[32];
+static int zx131_data_gem_cnt;
+
+typedef void (*zx131_pon_tx_fn)(struct sk_buff *skb);
+static zx131_pon_tx_fn zx131_tx_data_cb;
+
+typedef void (*zx131_pon_omci_rx_fn)(const void *data, u32 len,
+				     u32 w0, u32 w1, u32 w3);
+static zx131_pon_omci_rx_fn zx131_omci_rx_cb;
+
+int zx279131_pon_register_omci_rx(zx131_pon_omci_rx_fn fn)
+{
+	WRITE_ONCE(zx131_omci_rx_cb, fn);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_register_omci_rx);
+
+typedef void (*zx131_pon_rx_fn)(const void *data, u32 len, int qidx,
+				u32 w0, u32 w1, u32 w3);
+extern int zx279131_eth_register_pon_rx(zx131_pon_rx_fn fn, void *ctx);
 
 /* module parameters (override DT) */
 static char *zx131_sn_param;
@@ -617,10 +647,15 @@ static void zx131_set_state(struct zx279131_pon *pon, u8 state, u16 onu_id)
 	 * Vendor zx_xpon_hw_set_onu_state(): state O5 sets bit16 of 0x24
 	 * (and clears bit0), all other states clear bit16.
 	 */
-	if (state == ZX131_STATE_O5)
+	if (state == ZX131_STATE_O5) {
 		zx131_rmw(pon, XMAC_CTRL24, BIT(16) | BIT(0), BIT(16));
-	else
+		if (pon->ndev)
+			netif_carrier_on(pon->ndev);
+	} else {
 		zx131_rmw(pon, XMAC_CTRL24, BIT(16) | BIT(0), 0);
+		if (pon->ndev)
+			netif_carrier_off(pon->ndev);
+	}
 
 	pon->state_changes++;
 	dev_dbg(pon->dev, "state -> O%u onu_id=%u\n", state, id);
@@ -1085,6 +1120,184 @@ static void zx131_create_omci_channel(struct zx279131_pon *pon, u16 onu_id)
 		 zx131_rd(pon, XMAC_ODD_CFG3), zx131_rd(pon, XMAC_ODD_CFG4));
 }
 
+/* -------------------------------------------------------------------------
+ * PON GEM data path helpers exported to omci1.ko
+ * ----------------------------------------------------------------------- */
+int zx279131_pon_register_tx(void (*fn)(struct sk_buff *skb))
+{
+	WRITE_ONCE(zx131_tx_data_cb, fn);
+	pr_info("zx131: register tx cb %ps\n", fn);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_register_tx);
+
+static u16 zx131_tcont_entry(struct zx279131_pon *pon, unsigned int idx)
+{
+	u32 off = XMAC_TCONT_BASE + 4 * ((idx + 1) >> 1);
+	u32 val = zx131_rd(pon, off);
+
+	if (idx == 0 || (((idx + 1) & 1) == 0))
+		return val & 0xffff;
+	return (val >> 16) & 0xffff;
+}
+
+int zx279131_pon_find_tcont_slot(u16 alloc_id)
+{
+	struct zx279131_pon *pon = g_pon;
+	unsigned long flags;
+	int slot, ret = -ENOENT;
+
+	if (!pon)
+		return -ENODEV;
+	spin_lock_irqsave(&zx131_data_lock, flags);
+	for (slot = 0; slot < 30; slot++) {
+		u16 ent = zx131_tcont_entry(pon, slot);
+
+		if ((ent & 0x4000) && ((ent & 0x3fff) == (alloc_id & 0x3fff))) {
+			ret = slot;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&zx131_data_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_find_tcont_slot);
+
+int zx279131_pon_first_data_tcont(void)
+{
+	struct zx279131_pon *pon = g_pon;
+	unsigned long flags;
+	int slot, ret = -ENOENT;
+
+	if (!pon)
+		return -ENODEV;
+	spin_lock_irqsave(&zx131_data_lock, flags);
+	for (slot = 1; slot < 30; slot++) {
+		u16 ent = zx131_tcont_entry(pon, slot);
+
+		if ((ent & 0x4000) && (ent & 0x3fff)) {
+			ret = slot;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&zx131_data_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_first_data_tcont);
+
+int zx279131_pon_ensure_tcont(u16 alloc_id)
+{
+	struct zx279131_pon *pon = g_pon;
+	unsigned long flags;
+	int slot, ret = -ENOSPC;
+
+	if (!pon)
+		return -ENODEV;
+	alloc_id &= 0x3fff;
+	if (!alloc_id)
+		return -EINVAL;
+
+	spin_lock_irqsave(&zx131_data_lock, flags);
+	for (slot = 0; slot < 30; slot++) {
+		u16 ent = zx131_tcont_entry(pon, slot);
+
+		if ((ent & 0x4000) && ((ent & 0x3fff) == alloc_id)) {
+			spin_unlock_irqrestore(&zx131_data_lock, flags);
+			return slot;
+		}
+	}
+	for (slot = 1; slot < 30; slot++) {
+		u16 ent = zx131_tcont_entry(pon, slot);
+
+		if (!(ent & 0x4000) || !(ent & 0x3fff)) {
+			zx131_write_tcont(pon, slot, alloc_id, true);
+			pr_info("zx131: alloc T-CONT alloc_id=%u -> slot=%d\n",
+				alloc_id, slot);
+			ret = slot;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&zx131_data_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_ensure_tcont);
+
+int zx279131_pon_add_gem(u16 gemid, bool up, bool down)
+{
+	struct zx279131_pon *pon = g_pon;
+	struct zx131_data_gem *dg;
+	unsigned long flags;
+	int idx, i;
+
+	if (!pon)
+		return -ENODEV;
+	spin_lock_irqsave(&zx131_data_lock, flags);
+	for (i = 0; i < zx131_data_gem_cnt; i++) {
+		if (zx131_data_gems[i].gemid == gemid) {
+			dg = &zx131_data_gems[i];
+			if (up)
+				zx131_wr(pon, XMAC_GEM_UP_TABLE + dg->idx * 4, gemid);
+			if (down)
+				zx131_wr(pon, XMAC_GEM_DN_TABLE + dg->idx * 4, gemid);
+			dg->up |= up;
+			dg->down |= down;
+			zx131_cam_write(pon, gemid, 2);
+			zx131_ugem_write(pon, gemid, false);
+			spin_unlock_irqrestore(&zx131_data_lock, flags);
+			return 0;
+		}
+	}
+	if (zx131_data_gem_cnt >= (int)ARRAY_SIZE(zx131_data_gems)) {
+		spin_unlock_irqrestore(&zx131_data_lock, flags);
+		return -ENOSPC;
+	}
+	idx = ZX131_OMCI_GEM_IDX + 1 + zx131_data_gem_cnt;
+	dg = &zx131_data_gems[zx131_data_gem_cnt++];
+	dg->gemid = gemid;
+	dg->idx = (u8)idx;
+	dg->up = up;
+	dg->down = down;
+	if (up)
+		zx131_wr(pon, XMAC_GEM_UP_TABLE + idx * 4, gemid);
+	if (down)
+		zx131_wr(pon, XMAC_GEM_DN_TABLE + idx * 4, gemid);
+	zx131_cam_write(pon, gemid, 2);
+	zx131_ugem_write(pon, gemid, false);
+	pr_info("zx131: add GEM id=%u idx=%d up=%d down=%d cam=%#x ugem=%#x\n",
+		gemid, idx, up, down, zx131_rd(pon, XMAC_CAM_DATA),
+		zx131_rd(pon, XMAC_UGEM_DATA));
+	spin_unlock_irqrestore(&zx131_data_lock, flags);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_add_gem);
+
+int zx279131_pon_del_gem(u16 gemid)
+{
+	struct zx279131_pon *pon = g_pon;
+	unsigned long flags;
+	int i;
+
+	if (!pon)
+		return -ENODEV;
+	spin_lock_irqsave(&zx131_data_lock, flags);
+	for (i = 0; i < zx131_data_gem_cnt; i++) {
+		if (zx131_data_gems[i].gemid == gemid) {
+			u8 idx = zx131_data_gems[i].idx;
+
+			zx131_wr(pon, XMAC_GEM_UP_TABLE + idx * 4, 0);
+			zx131_wr(pon, XMAC_GEM_DN_TABLE + idx * 4, 0);
+			zx131_cam_write(pon, gemid, 0);
+			zx131_data_gems[i] = zx131_data_gems[--zx131_data_gem_cnt];
+			spin_unlock_irqrestore(&zx131_data_lock, flags);
+			pr_info("zx131: del GEM id=%u\n", gemid);
+			return 0;
+		}
+	}
+	spin_unlock_irqrestore(&zx131_data_lock, flags);
+	return -ENOENT;
+}
+EXPORT_SYMBOL_GPL(zx279131_pon_del_gem);
+
 static void zx131_reset_activation(struct zx279131_pon *pon)
 {
 	unsigned int idx;
@@ -1105,6 +1318,22 @@ static void zx131_reset_activation(struct zx279131_pon *pon)
 	zx131_wr(pon, XMAC_GEM_CFG, 0);
 	zx131_wr(pon, XMAC_UGEM_CTRL, zx131_rd(pon, XMAC_UGEM_CTRL) & ~BIT(2));
 	zx131_wr(pon, XMAC_EQD, 0);
+	{
+		unsigned long flags;
+		int i;
+
+		spin_lock_irqsave(&zx131_data_lock, flags);
+		for (i = 0; i < zx131_data_gem_cnt; i++) {
+			u8 gidx = zx131_data_gems[i].idx;
+			u16 gid = zx131_data_gems[i].gemid;
+
+			zx131_wr(pon, XMAC_GEM_UP_TABLE + gidx * 4, 0);
+			zx131_wr(pon, XMAC_GEM_DN_TABLE + gidx * 4, 0);
+			zx131_cam_write(pon, gid, 0);
+		}
+		zx131_data_gem_cnt = 0;
+		spin_unlock_irqrestore(&zx131_data_lock, flags);
+	}
 	for (idx = 0; idx <= 15; idx++)
 		zx131_write_tcont(pon, idx, 0, false);
 
@@ -2531,9 +2760,51 @@ static int zx131_ndo_stop(struct net_device *ndev)
 static netdev_tx_t zx131_ndo_start_xmit(struct sk_buff *skb,
 					struct net_device *ndev)
 {
-	/* v0.2: GEM TX path */
-	dev_kfree_skb_any(skb);
+	zx131_pon_tx_fn fn = READ_ONCE(zx131_tx_data_cb);
+
+	if (fn)
+		fn(skb);
+	else
+		dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
+}
+
+static void zx131_pon_rx_cb(const void *data, u32 len, int qidx,
+			    u32 w0, u32 w1, u32 w3)
+{
+	struct zx279131_pon *pon = g_pon;
+	struct sk_buff *skb;
+	static int dbg_cnt;
+
+	if (qidx == 15) {
+		zx131_pon_omci_rx_fn omci = READ_ONCE(zx131_omci_rx_cb);
+
+		if (omci)
+			omci(data, len, w0, w1, w3);
+		return;
+	}
+	if (!pon || !pon->ndev)
+		return;
+	if (len < 14 || len > 2000) {
+		pon->ndev->stats.rx_dropped++;
+		return;
+	}
+	if (dbg_cnt < 24) {
+		dbg_cnt++;
+		dev_info(pon->dev,
+			 "PON RX q%d len=%u w0=%08x w1=%08x w3=%08x hdr=%*phN\n",
+			 qidx, len, w0, w1, w3, (int)min_t(u32, len, 32), data);
+	}
+	skb = netdev_alloc_skb_ip_align(pon->ndev, len);
+	if (!skb) {
+		pon->ndev->stats.rx_dropped++;
+		return;
+	}
+	memcpy(skb_put(skb, len), data, len);
+	skb->protocol = eth_type_trans(skb, pon->ndev);
+	pon->ndev->stats.rx_packets++;
+	pon->ndev->stats.rx_bytes += len;
+	netif_rx(skb);
 }
 
 static const struct net_device_ops zx131_netdev_ops = {
@@ -2641,10 +2912,25 @@ static int zx131_probe(struct platform_device *pdev)
 	ndev->netdev_ops = &zx131_netdev_ops;
 	pon->ndev = ndev;
 
+	netif_carrier_off(ndev);
 	ret = register_netdev(ndev);
 	if (ret) {
 		free_netdev(ndev);
 		return ret;
+	}
+	{
+		int (*regfn)(zx131_pon_rx_fn, void *);
+
+		regfn = (int (*)(zx131_pon_rx_fn, void *))
+			symbol_get(zx279131_eth_register_pon_rx);
+
+		if (regfn) {
+			regfn(zx131_pon_rx_cb, pon);
+			symbol_put(zx279131_eth_register_pon_rx);
+			dev_info(dev, "probe: registered PON RX hook with eth\n");
+		} else {
+			dev_warn(dev, "probe: eth PON RX hook not present\n");
+		}
 	}
 
 	dev_info(dev, "probe: netdev registered\n");
@@ -2813,6 +3099,18 @@ static void zx131_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&pon->work);
 	debugfs_remove_recursive(pon->dbgdir);
 	device_remove_group(&ndev->dev, &zx131_xpon_group);
+	{
+		int (*regfn)(zx131_pon_rx_fn, void *);
+
+		regfn = (int (*)(zx131_pon_rx_fn, void *))
+			symbol_get(zx279131_eth_register_pon_rx);
+
+		if (regfn) {
+			regfn(NULL, NULL);
+			symbol_put(zx279131_eth_register_pon_rx);
+		}
+	}
+	WRITE_ONCE(zx131_tx_data_cb, NULL);
 	unregister_netdev(ndev);
 	free_netdev(ndev);
 	g_pon = NULL;

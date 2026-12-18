@@ -1,0 +1,1633 @@
+Subject: [PATCH] net: zte: add ZX279131 PP/SW 4GE Ethernet driver
+
+Register-level port of the stock 6.18 ZX279131 PP/SW Ethernet driver
+for the T60G: 4 internal PHYs on MDIO 0xa..0xd, PP RX/TX descriptor
+rings from reserved memory, BMU buffer management, SMAC/SQMG setup and
+NAPI receive path. Creates lan1..lan4 independent netdevs.
+
+---
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279131-eth.c
+@@ -0,0 +1,1614 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279131 PP/SW + 4x internal GE PHY Ethernet driver.
++ *
++ * Register-level port of the ZX279131 PP/SW Ethernet block used on T60G
++ * (4 internal PHYs at MDIO 0xa..0xd, PP RX/TX rings in reserved memory).
++ * The optional IDM / PON offload path is intentionally not enabled here;
++ * LAN traffic uses the primary PP RX/TX queues and NAPI.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/etherdevice.h>
++#include <linux/if_ether.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_net.h>
++#include <linux/platform_device.h>
++#include <linux/processor.h>
++#include <linux/random.h>
++#include <linux/skbuff.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/swab.h>
++#include <linux/timer.h>
++#include <linux/workqueue.h>
++
++#define ZX_ETH_PORTS		4
++#define ZX_ETH_RX_DESC_PER_Q	4096
++#define ZX_ETH_RX_DESC_SIZE	16
++#define ZX_ETH_TX_DESC_COUNT	1024
++#define ZX_ETH_TX_DESC_SIZE	32
++#define ZX_ETH_BUF_SIZE		2048
++#define ZX_ETH_MAX_FRAME	2000
++#define ZX_ETH_TX_STOP_THRESH	0x1ff
++#define ZX_ETH_TX_WAKE_THRESH	0x180
++#define ZX_ETH_TX_MIN_FREE	0x190
++
++struct zx_eth;
++
++struct zx_port_priv {
++	struct zx_eth *g;
++	struct net_device *netdev;
++	u32 port;
++	int speed;
++	u8 link;
++};
++
++struct zx_rx_desc {
++	u32 w0;
++	u32 w1;
++	u32 w2;
++	u32 w3;
++};
++
++struct zx_tx_desc {
++	u64 dw0;
++	u32 bp;
++	u32 ctrl;
++	u64 dw2;
++	u64 dw3;
++};
++
++struct zx_eth {
++	struct device *dev;
++	struct net_device *dummy;
++	struct zx_port_priv *ports[ZX_ETH_PORTS];
++	struct napi_struct napi;
++	struct delayed_work phy_work;
++	struct timer_list tx_timer;
++
++	void __iomem *pp;
++	void __iomem *sw;
++	void __iomem *mdio;
++	void __iomem *topcrm;
++	void __iomem *efuse;
++	void __iomem *pon;
++
++	struct clk *mdio_wclk;
++	struct clk *mdio_pclk;
++
++	void *pool_va;
++	phys_addr_t pool_phys;
++	resource_size_t pool_size;
++
++	void *rings_va;
++	phys_addr_t rings_phys;
++	resource_size_t rings_size;
++
++	void *rx_ring;
++	phys_addr_t rx_ring_phys;
++	void *rx_aux;
++	phys_addr_t rx_aux_phys;
++	void *tx_ring;
++	phys_addr_t tx_ring_phys;
++	void *tbl1;
++	phys_addr_t tbl1_phys;
++	void *tbl2;
++	phys_addr_t tbl2_phys;
++
++	u32 rxq_tail[16];
++	u32 tx_prod;
++	u32 tx_pending;
++	u32 offload_tx_pending;
++
++	bool need_wake_lan;
++	bool tx_queue_stopped;
++	bool idm_present;
++
++	int irq;
++	int open_count;
++	int phy_addr[ZX_ETH_PORTS];
++	int phy_last_status[ZX_ETH_PORTS];
++	u32 smac_cfg[ZX_ETH_PORTS];
++
++	u32 bmu_credit;
++
++	spinlock_t tx_lock;
++	spinlock_t bmu_lock;
++	struct mutex open_lock;
++};
++
++static inline u32 zx_pp_rd(struct zx_eth *g, u32 off)
++{
++	return readl(g->pp + off);
++}
++
++static inline void zx_pp_wr(struct zx_eth *g, u32 off, u32 val)
++{
++	writel(val, g->pp + off);
++}
++
++static inline u32 zx_sw_rd(struct zx_eth *g, u32 off)
++{
++	return readl(g->sw + off);
++}
++
++static inline void zx_sw_wr(struct zx_eth *g, u32 off, u32 val)
++{
++	writel(val, g->sw + off);
++}
++
++static int zx_wait_pp_bit1(struct zx_eth *g, u32 off, int loops)
++{
++	int i;
++
++	for (i = 0; i < loops; i++) {
++		if (zx_pp_rd(g, off) & 1)
++			return 0;
++		usleep_range(1, 2);
++	}
++	return -ETIMEDOUT;
++}
++
++static int zx_wait_sw_bit1(struct zx_eth *g, u32 off, int loops)
++{
++	int i;
++
++	for (i = 0; i < loops; i++) {
++		if (zx_sw_rd(g, off) & 1)
++			return 0;
++		usleep_range(1, 2);
++	}
++	return -ETIMEDOUT;
++}
++
++static int zx_mdio_one(struct zx_eth *g, int phy, int reg, u32 val,
++		       bool is_write, u32 *out)
++{
++	u32 cmd;
++	int i, ret = 0;
++
++	phy &= 0x1f;
++	reg &= 0x1f;
++
++	/* Replicate the stock MDIO controller programming sequence. */
++	writel(0, g->mdio + 0x14);
++	writel(0, g->mdio + 0x10);
++	if (is_write)
++		writel(val & 0xffff, g->mdio + 0x4);
++
++	if (is_write)
++		cmd = 0x5400 | (phy << 5) | reg;
++	else
++		cmd = 0x5800 | (phy << 5) | reg;
++	writel(cmd, g->mdio + 0x14);
++
++	for (i = 0; i < 2000; i++) {
++		if (readl(g->mdio + 0x10) & 1)
++			break;
++		usleep_range(2, 5);
++	}
++	if (i == 2000)
++		ret = -ETIMEDOUT;
++
++	if (!is_write && ret == 0)
++		*out = readl(g->mdio + 0x8) & 0xffff;
++
++	writel(0, g->mdio + 0x10);
++	writel(readl(g->mdio + 0x14) & ~(1u << 14), g->mdio + 0x14);
++	return ret;
++}
++
++static inline int zx_mdio_write(struct zx_eth *g, int phy, int reg, u32 val)
++{
++	return zx_mdio_one(g, phy, reg, val, true, NULL);
++}
++
++static int zx_mdio_read(struct zx_eth *g, int phy, int reg)
++{
++	u32 v = 0;
++	int ret;
++
++	ret = zx_mdio_one(g, phy, reg, 0, false, &v);
++	if (ret)
++		return ret;
++	return (int)v;
++}
++
++static void zx_pp_write_mac(struct zx_eth *g, const u8 *mac)
++{
++	u32 hi = ((u32)mac[0] << 8) | mac[1];
++	u32 lo = ((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
++		 ((u32)mac[4] << 8) | mac[5];
++
++	zx_pp_wr(g, 0x4, lo);
++	zx_pp_wr(g, 0x8, (zx_pp_rd(g, 0x8) & 0xffff0000) | hi);
++	zx_sw_wr(g, 0x140, lo);
++	zx_sw_wr(g, 0x144, (zx_sw_rd(g, 0x144) & 0xffff0000) | hi);
++}
++
++static void zx_usch_write_ram(struct zx_eth *g, int chan, int idx, u32 val)
++{
++	zx_wait_pp_bit1(g, 0x1c018, 2000);
++	zx_pp_wr(g, 0x1c014, ((u32)chan << 22) | (u32)idx);
++	zx_pp_wr(g, 0x1c01c, val);
++}
++
++static void zx_sqmg_set_ram(struct zx_eth *g, int idx, int sel, u32 val)
++{
++	zx_wait_sw_bit1(g, 0x20018, 2000);
++	zx_sw_wr(g, 0x20014, (u32)idx | ((u32)sel << 22));
++	zx_sw_wr(g, 0x20020, 0);
++	zx_sw_wr(g, 0x2001c, val);
++	zx_wait_sw_bit1(g, 0x20018, 2000);
++}
++
++static void zx_smac_reset(struct zx_eth *g, u32 mask)
++{
++	u32 v = zx_sw_rd(g, 0x2c0004);
++
++	zx_sw_wr(g, 0x2c0004, v & ~mask);
++	usleep_range(1000, 1500);
++	zx_sw_wr(g, 0x2c0004, v | mask);
++	usleep_range(1000, 1500);
++}
++
++static void zx_smac_init_port(struct zx_eth *g, int port, u32 cfg)
++{
++	u32 base = (u32)(port + 1) << 18;
++	u32 bit = 1u << port;
++	u32 v;
++	int i;
++
++	if (!cfg) {
++		cfg = 0x706202;
++		/* stock sets w5 = 0x2000 for this default */
++	}
++
++	g->smac_cfg[port] = cfg;
++	zx_sw_wr(g, base, cfg);
++	zx_sw_wr(g, base + 0x8, 0x80000001);
++	zx_sw_wr(g, base + 0xe0, 0x00011200);
++	zx_sw_wr(g, base + 0xd00, zx_sw_rd(g, base + 0xd00) | 0x2);
++	zx_sw_wr(g, base + 0xd30, zx_sw_rd(g, base + 0xd30) | 0x20);
++
++	v = zx_sw_rd(g, 0x283f0);
++	if (cfg & 0x2000)
++		v &= ~bit;
++	else
++		v |= bit;
++	zx_sw_wr(g, 0x283f0, v);
++
++	for (i = 0; i < 1000; i++) {
++		if (zx_sw_rd(g, 0x28294 + (u32)port * 4) & 1)
++			break;
++		usleep_range(20, 40);
++	}
++	if (i < 1000)
++		zx_sw_wr(g, 0x28294 + (u32)port * 4 + 0x14, 1);
++}
++
++static int zx_bmu_alloc_bp(struct zx_eth *g, u32 min_free)
++{
++	u32 avail, v;
++	int i;
++
++	avail = zx_pp_rd(g, 0x10080) & 0x3fff;
++	if (avail <= min_free)
++		return -ENOSPC;
++
++	zx_pp_wr(g, 0x10014, 1);
++	for (i = 0; i < 2000; i++) {
++		if (!(zx_pp_rd(g, 0x10014) & 1))
++			break;
++		usleep_range(1, 2);
++	}
++	if (i == 2000)
++		return -ETIMEDOUT;
++
++	v = zx_pp_rd(g, 0x1000c);
++	zx_pp_wr(g, 0x10014, 0);
++	if (!(v & 0x80000000u))
++		return -ENOSPC;
++	return (int)(v & 0xffff);
++}
++
++static void zx_bmu_free_bp(struct zx_eth *g, u32 bp, u32 flag)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&g->bmu_lock, flags);
++	if (!g->bmu_credit) {
++		int i;
++
++		for (i = 0; i < 2000; i++) {
++			u32 v = zx_pp_rd(g, 0x100dc);
++			g->bmu_credit = (v >> 3) & 0x3f;
++			if (g->bmu_credit)
++				break;
++			cpu_relax();
++		}
++	}
++	if (g->bmu_credit) {
++		g->bmu_credit--;
++		zx_pp_wr(g, 0x10010, (bp & 0xffff) | ((flag & 0xff) << 16));
++	}
++	spin_unlock_irqrestore(&g->bmu_lock, flags);
++}
++
++static void zx_pp_release_rx_desc(struct zx_eth *g, int qidx, u32 count, u32 kind)
++{
++	int i;
++
++	for (i = 0; i < 2000; i++) {
++		if (!(zx_pp_rd(g, 0xc064) & 1))
++			break;
++		usleep_range(1, 2);
++	}
++
++	zx_pp_wr(g, 0xc068, (((u32)qidx >> 3) << 14) |
++			    ((kind & 1) << 3) |
++			    ((u32)qidx & 7) |
++			    ((count & 0x3ff) << 4));
++	zx_pp_wr(g, 0xc064, 1);
++}
++
++static int zx_pp_rx_queue(struct zx_eth *g, int qidx, int budget)
++{
++	struct zx_rx_desc *ring = (struct zx_rx_desc *)
++		((char *)g->rx_ring + ((u32)qidx << 16));
++	u32 tail = g->rxq_tail[qidx];
++	int i, good = 0, bad = 0;
++
++	for (i = 0; i < budget; i++) {
++		struct zx_rx_desc *d = &ring[tail];
++		u32 w0 = d->w0, w1 = d->w1, w2 = d->w2, w3 = d->w3;
++		u32 bp = (w2 >> 2) & 0xffff;
++		u32 len = w2 >> 18;
++		u32 flag = (w3 >> 30) & 1;
++		u32 idx, size_limit;
++
++		tail = (tail + 1) & (ZX_ETH_RX_DESC_PER_Q - 1);
++
++		if (!(w2 & 2)) {
++			bad++;
++			continue;
++		}
++		good++;
++
++		size_limit = flag ? 0x200 : 0x3000;
++		if (size_limit <= bp)
++			continue;
++
++		idx = bp + (flag ? 0x3000 : 0);
++		if (!(w1 & 4) && !(qidx > 7) && !(w3 & 1) &&
++		    len > 0 && len <= 0x7e0) {
++			int port = (int)((w1 >> 3) & 0x1f) - 1;
++			struct zx_port_priv *priv = NULL;
++			struct net_device *dev = NULL;
++			dma_addr_t phys;
++
++			if (port >= 0 && port < ZX_ETH_PORTS)
++				priv = g->ports[port];
++			if (priv)
++				dev = priv->netdev;
++
++			if (dev && netif_running(dev)) {
++				phys = g->pool_phys + ((phys_addr_t)idx << 11);
++				dma_sync_single_for_cpu(g->dev, phys,
++							ALIGN(len + 0x10, 64),
++							DMA_FROM_DEVICE);
++				{
++					struct sk_buff *skb =
++						netdev_alloc_skb_ip_align(dev, len);
++					if (skb) {
++						skb_put(skb, len);
++						memcpy(skb->data,
++						       (char *)g->pool_va +
++						       ((phys_addr_t)idx << 11) + 0x10,
++						       len);
++						skb->protocol = eth_type_trans(skb, dev);
++						dev->stats.rx_packets++;
++						dev->stats.rx_bytes += len;
++						netif_receive_skb(skb);
++					} else {
++						dev->stats.rx_dropped++;
++					}
++				}
++				(void)w0;
++			}
++		}
++
++		zx_bmu_free_bp(g, bp, flag);
++	}
++
++	g->rxq_tail[qidx] = tail;
++
++	if (bad)
++		zx_pp_release_rx_desc(g, qidx, bad, 0);
++	if (good)
++		zx_pp_release_rx_desc(g, qidx, good, 1);
++
++	return budget;
++}
++
++static void zx_tx_wake_all(struct zx_eth *g)
++{
++	int i;
++
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		struct zx_port_priv *priv = g->ports[i];
++
++		if (priv && priv->netdev && netif_running(priv->netdev))
++			netif_tx_wake_all_queues(priv->netdev);
++	}
++}
++
++static void zx_tx_stop_all(struct zx_eth *g)
++{
++	int i;
++
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		struct zx_port_priv *priv = g->ports[i];
++
++		if (priv && priv->netdev && netif_running(priv->netdev))
++			netif_tx_stop_all_queues(priv->netdev);
++	}
++}
++
++/* Called with tx_lock held */
++static void zx_tx_reclaim_locked(struct zx_eth *g)
++{
++	u32 c1 = zx_pp_rd(g, 0x18058) & 0xffff;
++	u32 c2 = zx_pp_rd(g, 0x18068) & 0xffff;
++
++	if (c1) {
++		g->offload_tx_pending = g->offload_tx_pending >= c1 ?
++			g->offload_tx_pending - c1 : 0;
++	}
++	if (c2) {
++		g->tx_pending = g->tx_pending >= c2 ?
++			g->tx_pending - c2 : 0;
++	}
++
++	if (g->need_wake_lan && g->offload_tx_pending <= ZX_ETH_TX_WAKE_THRESH) {
++		g->need_wake_lan = false;
++	}
++	if (g->tx_queue_stopped && g->tx_pending <= ZX_ETH_TX_WAKE_THRESH) {
++		g->tx_queue_stopped = false;
++		zx_tx_wake_all(g);
++	}
++}
++
++static void zx_tx_timer_fn(struct timer_list *t)
++{
++	struct zx_eth *g = timer_container_of(g, t, tx_timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&g->tx_lock, flags);
++	zx_tx_reclaim_locked(g);
++	if (g->tx_queue_stopped && g->open_count > 0)
++		mod_timer(&g->tx_timer, jiffies + 1);
++	spin_unlock_irqrestore(&g->tx_lock, flags);
++}
++
++static irqreturn_t zx_eth_irq(int irq, void *data)
++{
++	struct zx_eth *g = data;
++	u32 status = zx_pp_rd(g, 0x100);
++	u32 mask = zx_pp_rd(g, 0x104);
++
++	if ((status & ~mask & 3) == 0)
++		return IRQ_NONE;
++
++	zx_pp_wr(g, 0x104, mask | 7);
++	if (napi_schedule_prep(&g->napi))
++		__napi_schedule(&g->napi);
++	return IRQ_HANDLED;
++}
++
++static int zx_eth_poll(struct napi_struct *napi, int budget)
++{
++	struct zx_eth *g = container_of(napi, struct zx_eth, napi);
++	unsigned long flags;
++	int q, done = 0;
++
++	for (q = 7; q >= 0 && done < budget; q--) {
++		u32 status = zx_pp_rd(g, 0x18100 + (u32)q * 4);
++		u32 lo = status & 0xffff;
++		u32 hi = status >> 16;
++
++		if (hi) {
++			int n = min_t(int, (int)hi, budget - done);
++			if (n > 0)
++				done += zx_pp_rx_queue(g, q + 8, n);
++		}
++		if (lo && done < budget) {
++			int n = min_t(int, (int)lo, budget - done);
++			if (n > 0)
++				done += zx_pp_rx_queue(g, q, n);
++		}
++	}
++
++	spin_lock_irqsave(&g->tx_lock, flags);
++	if (g->offload_tx_pending || g->tx_pending || g->tx_queue_stopped ||
++	    g->need_wake_lan)
++		zx_tx_reclaim_locked(g);
++	spin_unlock_irqrestore(&g->tx_lock, flags);
++
++	if (done < budget) {
++		if (napi_complete_done(napi, done))
++			zx_pp_wr(g, 0x104, zx_pp_rd(g, 0x104) & ~3u);
++	}
++	return done;
++}
++
++static netdev_tx_t zx_start_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct zx_port_priv *priv = netdev_priv(dev);
++	struct zx_eth *g = priv->g;
++	unsigned long flags;
++	u32 len = skb->len;
++	int bp;
++	u32 idx, maxlen;
++	struct zx_tx_desc *d;
++	u32 ctrl;
++	dma_addr_t phys;
++
++	if (len > ZX_ETH_MAX_FRAME) {
++		dev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	spin_lock_irqsave(&g->tx_lock, flags);
++
++	if (g->tx_pending > 0x1f)
++		zx_tx_reclaim_locked(g);
++
++	if (g->tx_pending > ZX_ETH_TX_STOP_THRESH) {
++		if (!g->tx_queue_stopped) {
++			g->tx_queue_stopped = true;
++			zx_tx_stop_all(g);
++		}
++		if (!timer_pending(&g->tx_timer))
++			mod_timer(&g->tx_timer, jiffies + 1);
++		spin_unlock_irqrestore(&g->tx_lock, flags);
++		dev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	bp = zx_bmu_alloc_bp(g, ZX_ETH_TX_MIN_FREE);
++	if (bp < 0 || bp > 0x2fff) {
++		spin_unlock_irqrestore(&g->tx_lock, flags);
++		dev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	idx = (u32)bp;
++	phys = g->pool_phys + ((phys_addr_t)idx << 11);
++	if (skb_copy_bits(skb, 0, (char *)g->pool_va + ((phys_addr_t)idx << 11) + 0x10,
++			  len) < 0) {
++		zx_bmu_free_bp(g, idx, 0);
++		spin_unlock_irqrestore(&g->tx_lock, flags);
++		dev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	maxlen = max_t(u32, len, 64);
++	if (len < 64)
++		memset((char *)g->pool_va + ((phys_addr_t)idx << 11) + 0x10 + len,
++		       0, 64 - len);
++
++	dma_sync_single_for_device(g->dev, phys,
++				   ALIGN(maxlen + 0x10, 64), DMA_TO_DEVICE);
++
++	d = (struct zx_tx_desc *)((char *)g->tx_ring +
++				  (g->tx_prod & (ZX_ETH_TX_DESC_COUNT - 1)) *
++				  ZX_ETH_TX_DESC_SIZE);
++	d->dw0 = 0xa000000000008000ULL;
++	d->bp = idx << 16;
++	ctrl = (((u32)priv->port + 1) << 2) |
++	       ((maxlen & 0x3fff) << 15) | 0x20012001u;
++	d->ctrl = ctrl;
++	d->dw2 = 1;
++	d->dw3 = 4;
++	g->tx_prod++;
++
++	dsb(st);
++	zx_pp_wr(g, 0x18064, 1);
++	g->tx_pending++;
++
++	dev->stats.tx_packets++;
++	dev->stats.tx_bytes += len;
++
++	if (g->tx_pending > ZX_ETH_TX_STOP_THRESH && !g->tx_queue_stopped) {
++		g->tx_queue_stopped = true;
++		zx_tx_stop_all(g);
++		if (!timer_pending(&g->tx_timer))
++			mod_timer(&g->tx_timer, jiffies + 1);
++	}
++
++	spin_unlock_irqrestore(&g->tx_lock, flags);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int zx_port_open(struct net_device *dev)
++{
++	struct zx_port_priv *priv = netdev_priv(dev);
++	struct zx_eth *g = priv->g;
++
++	netif_carrier_off(dev);
++	priv->speed = -1;
++	priv->link = 0xff;
++
++	mutex_lock(&g->open_lock);
++	if (g->open_count++ == 0) {
++		napi_enable(&g->napi);
++		zx_pp_wr(g, 0x104, zx_pp_rd(g, 0x104) & ~3u);
++	}
++	mutex_unlock(&g->open_lock);
++
++	mod_delayed_work(system_wq, &g->phy_work, 0);
++	return 0;
++}
++
++static int zx_port_stop(struct net_device *dev)
++{
++	struct zx_port_priv *priv = netdev_priv(dev);
++	struct zx_eth *g = priv->g;
++	u32 off = (u32)(priv->port + 1) << 18;
++	bool last = false;
++
++	netif_carrier_off(dev);
++	priv->speed = -1;
++	priv->link = 0xff;
++	g->phy_last_status[priv->port] = -1;
++	zx_sw_wr(g, off, zx_sw_rd(g, off) & ~3u);
++
++	mutex_lock(&g->open_lock);
++	if (--g->open_count == 0) {
++		zx_pp_wr(g, 0x104, zx_pp_rd(g, 0x104) | 7u);
++		napi_disable(&g->napi);
++		last = true;
++	}
++	mutex_unlock(&g->open_lock);
++
++	if (last) {
++		cancel_delayed_work_sync(&g->phy_work);
++		timer_delete_sync(&g->tx_timer);
++	}
++	return 0;
++}
++
++static int zx_set_mac_address(struct net_device *dev, void *p)
++{
++	struct sockaddr *addr = p;
++	struct zx_port_priv *priv = netdev_priv(dev);
++	int ret;
++
++	ret = eth_mac_addr(dev, addr);
++	if (ret)
++		return ret;
++
++	if (priv->port == 0)
++		zx_pp_write_mac(priv->g, dev->dev_addr);
++	return 0;
++}
++
++static const struct net_device_ops zx_netdev_ops = {
++	.ndo_open		= zx_port_open,
++	.ndo_stop		= zx_port_stop,
++	.ndo_start_xmit		= zx_start_xmit,
++	.ndo_set_mac_address	= zx_set_mac_address,
++};
++
++static void zx_phy_poll_work(struct work_struct *work)
++{
++	struct zx_eth *g = container_of(to_delayed_work(work),
++					struct zx_eth, phy_work);
++	bool any_running = false;
++	int i;
++
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		struct zx_port_priv *priv = g->ports[i];
++		struct net_device *dev;
++		u32 off, sreg, linkbits;
++		int v2, speed_code;
++		bool full, duplex_changed;
++
++		if (!priv)
++			continue;
++		dev = priv->netdev;
++
++		if (!netif_running(dev)) {
++			if (g->phy_last_status[i] != -1) {
++				g->phy_last_status[i] = -1;
++				off = (u32)(i + 1) << 18;
++				zx_sw_wr(g, off, zx_sw_rd(g, off) & ~3u);
++			}
++			priv->speed = -1;
++			priv->link = 0xff;
++			if (netif_carrier_ok(dev))
++				netif_carrier_off(dev);
++			continue;
++		}
++
++		any_running = true;
++		off = (u32)(i + 1) << 18;
++
++		zx_mdio_read(g, g->phy_addr[i], 0x19);
++		v2 = zx_mdio_read(g, g->phy_addr[i], 0x1a);
++
++		if (v2 < 0 || !(v2 & 0x40)) {
++			if (g->phy_last_status[i] != -1) {
++				g->phy_last_status[i] = -1;
++				priv->speed = -1;
++				priv->link = 0xff;
++				zx_sw_wr(g, off, zx_sw_rd(g, off) & ~3u);
++				if (netif_carrier_ok(dev))
++					netif_carrier_off(dev);
++				netdev_info(dev, "link down\n");
++			}
++			continue;
++		}
++
++		linkbits = (u32)v2 & 0x380;
++		if (g->phy_last_status[i] == (int)linkbits) {
++			zx_sw_wr(g, off, zx_sw_rd(g, off) | 3u);
++			if (!netif_carrier_ok(dev))
++				netif_carrier_on(dev);
++			continue;
++		}
++
++		speed_code = (v2 >> 8) & 3;
++		if (speed_code == 3)
++			continue;
++
++		sreg = zx_sw_rd(g, off);
++		if (speed_code == 2) {
++			sreg &= ~0x8000u;
++		} else {
++			sreg &= ~0xc000u;
++			if (speed_code == 1)
++				sreg |= 0x8000u;
++			else
++				sreg |= 0xc000u;
++		}
++
++		full = (v2 & 0x80) != 0;
++		if (full)
++			sreg |= 0x2000u;
++		else
++			sreg &= ~0x2000u;
++
++		duplex_changed = ((zx_sw_rd(g, off) ^ sreg) & 0x2000u) != 0;
++		if (duplex_changed) {
++			zx_smac_reset(g, 1u << i);
++			zx_smac_init_port(g, i, sreg);
++		}
++
++		zx_sw_wr(g, off, sreg | 3u);
++		g->phy_last_status[i] = (int)linkbits;
++		priv->speed = (speed_code == 2) ? 1000 :
++			      (speed_code == 1) ? 100 : 10;
++		priv->link = full ? 1 : 0;
++		if (!netif_carrier_ok(dev))
++			netif_carrier_on(dev);
++		netdev_info(dev, "link up (%dM %s)\n", priv->speed,
++			    full ? "full" : "half");
++	}
++
++	if (any_running)
++		queue_delayed_work(system_wq, &g->phy_work,
++				   msecs_to_jiffies(100));
++}
++
++static void zx_hw_init(struct zx_eth *g)
++{
++	u32 v;
++	int i, j, bit;
++
++	/* topcrm + SW/PON reset sequence */
++	if (g->topcrm) {
++		writel(readl(g->topcrm + 0x4c) | 0x7e00u,
++		       g->topcrm + 0x4c);
++		usleep_range(10000, 11000);
++	}
++
++	if (g->pon) {
++		zx_sw_wr(g, 0x2c0004, 0);
++		writel(0, g->pon + 0x240004);
++		usleep_range(8000, 10000);
++		zx_sw_wr(g, 0x2c0004, 0xffffffff);
++		writel(0xffffffff, g->pon + 0x240004);
++		usleep_range(4000, 5000);
++	}
++
++	zx_sw_wr(g, 0x20080, 4);
++	zx_sw_wr(g, 0x8, 0xffffffff);
++	zx_sw_wr(g, 0xc, 0x1ff);
++	zx_pp_wr(g, 0x128, 0x3e00);
++	usleep_range(20000, 21000);
++	if (g->pon) {
++		writel(0, g->pon + 0x18);
++		usleep_range(10000, 11000);
++	}
++
++	zx_pp_wr(g, 0x104, 0xffffffff);
++	zx_pp_wr(g, 0xa0, 0x8100);
++	zx_pp_wr(g, 0xa4, 0x9100);
++	zx_pp_wr(g, 0xa8, 0x88a8);
++	zx_pp_wr(g, 0xac, 0x9200);
++	zx_pp_wr(g, 0xb0, 0x8100);
++	zx_pp_wr(g, 0xb4, 0x8100);
++	zx_pp_wr(g, 0xb8, 0x8100);
++	zx_pp_wr(g, 0xbc, 0x8100);
++
++	/* Table init loops */
++	for (i = 0; i < 0x108; i++) {
++		zx_wait_pp_bit1(g, 0xc018, 5000);
++		zx_pp_wr(g, 0xc014, (u32)i);
++		zx_pp_wr(g, 0xc028, 0);
++		zx_pp_wr(g, 0xc024, 0);
++		zx_pp_wr(g, 0xc020, 0);
++		zx_pp_wr(g, 0xc01c, i > 7 ? 0x003ff840 : 0x00600020);
++	}
++	for (i = 0; i < 0x108; i++) {
++		zx_wait_pp_bit1(g, 0xc018, 5000);
++		zx_pp_wr(g, 0xc014, (u32)i | 0x800000);
++		zx_pp_wr(g, 0xc028, 0);
++		zx_pp_wr(g, 0xc024, 0);
++		zx_pp_wr(g, 0xc020, 0);
++		zx_pp_wr(g, 0xc01c, 0x00400020);
++	}
++	for (i = 0; i < 0x100; i++) {
++		zx_wait_pp_bit1(g, 0xc018, 5000);
++		zx_pp_wr(g, 0xc014, (u32)i | 0x1000000);
++		zx_pp_wr(g, 0xc028, 0x20);
++		zx_pp_wr(g, 0xc024, 0x00100200);
++		zx_pp_wr(g, 0xc020, 0x0100ff80);
++		zx_pp_wr(g, 0xc01c, 0xff803fff);
++	}
++	for (i = 0; i < 9; i++) {
++		zx_wait_pp_bit1(g, 0xc018, 5000);
++		zx_pp_wr(g, 0xc014, (u32)i | 0x1800000);
++		zx_pp_wr(g, 0xc028, 0);
++		zx_pp_wr(g, 0xc024, 0);
++		zx_pp_wr(g, 0xc020, 0);
++		zx_pp_wr(g, 0xc01c, 0x00c00040);
++	}
++
++	zx_pp_wr(g, 0xc040, 0x3ff);
++	zx_pp_wr(g, 0xc070, 0x1fff);
++	zx_pp_wr(g, 0xc074, 0x1fff9fff);
++	zx_pp_wr(g, 0xc004, 0x1e);
++	zx_pp_wr(g, 0xc060, 7);
++	zx_pp_wr(g, 0x4048, 0x37892);
++	zx_pp_wr(g, 0x404c, 2);
++	zx_pp_wr(g, 0x4050, 0);
++	zx_pp_wr(g, 0x408c, 1);
++	zx_pp_wr(g, 0x4134, 0xe0000000);
++	zx_pp_wr(g, 0x4488, 0x7fff7fff);
++	zx_pp_wr(g, 0x8044, 0xfac688);
++	zx_pp_wr(g, 0x8040, 0xfac688);
++	zx_pp_wr(g, 0x8048, 0x0ee6b280);
++
++	zx_pp_wr(g, 0x8000, zx_pp_rd(g, 0x8000) | 1);
++	zx_pp_wr(g, 0x14004, zx_pp_rd(g, 0x14004) & ~1u);
++	zx_pp_wr(g, 0x1c028, 0x1869);
++	zx_pp_wr(g, 0x1c024, 0x14);
++	zx_pp_wr(g, 0x1c004, 0x05f5e100);
++
++	/* USCH port table init */
++	for (j = 0; j < 0x20; j++) {
++		zx_pp_wr(g, 0x1c380 + (u32)j * 4, 0xff);
++		zx_usch_write_ram(g, 5, j, 0xfffff);
++		zx_usch_write_ram(g, 6, j, 0xfffff);
++		zx_usch_write_ram(g, 0, j, 0);
++		zx_usch_write_ram(g, 7, j, 0);
++	}
++	for (j = 0; j < 0x80; j++)
++		zx_usch_write_ram(g, 8, j, 0x100);
++	for (j = 0; j < 0x100; j++) {
++		zx_usch_write_ram(g, 1, j, 0x100);
++		zx_usch_write_ram(g, 2, j, 0xfffff);
++		zx_usch_write_ram(g, 3, j, 0xfffff);
++	}
++
++	zx_pp_wr(g, 0x1c000, 0x46);
++	zx_pp_wr(g, 0x20000, (zx_pp_rd(g, 0x20000) & ~7u) | 4u);
++	zx_pp_wr(g, 0x2004c, 6);
++	zx_pp_wr(g, 0x200b4, 0x41);
++	zx_pp_wr(g, 0x2c054, 1);
++	zx_pp_wr(g, 0x2c058, 2);
++	zx_pp_wr(g, 0x2c05c, 3);
++	zx_pp_wr(g, 0x10000, 0);
++	zx_pp_wr(g, 0x10004, 0x0104c040);
++	zx_pp_wr(g, 0x10008, 0x0104c040);
++	zx_pp_wr(g, 0x10058, 0x17f);
++	zx_pp_wr(g, 0x1005c, 0xf);
++
++	/* Endian-swapped lookup tables */
++	{
++		u16 *t1 = g->tbl1;
++		u16 *t2 = g->tbl2;
++
++		for (i = 0; i < 0x3000; i++)
++			t1[i] = swab16((u16)i);
++		for (i = 0; i < 0x200; i++)
++			t2[i] = swab16((u16)i);
++		dsb(st);
++	}
++
++	zx_pp_wr(g, 0xe8, (u32)g->tbl1_phys);
++	zx_pp_wr(g, 0xec, (u32)g->tbl2_phys);
++	zx_pp_wr(g, 0xf4, (u32)g->pool_phys);
++	zx_pp_wr(g, 0xf8, (u32)(g->pool_phys + 0x1800000));
++	zx_pp_wr(g, 0xfc, 0x08000800);
++	zx_pp_wr(g, 0xf0, (u32)g->rx_ring_phys);
++	zx_pp_wr(g, 0x10048, 0x30000000);
++	zx_pp_wr(g, 0x1004c, 0x02000000);
++	zx_pp_wr(g, 0x10014, 0);
++
++	zx_pp_wr(g, 0x18000, 0x003f6564);
++	zx_pp_wr(g, 0x18004, 0x7f);
++	zx_pp_wr(g, 0x18010, 0xffffffff);
++	zx_pp_wr(g, 0x18028, 1);
++	zx_pp_wr(g, 0x1802c, 1);
++	zx_pp_wr(g, 0x18030, 0x4e20);
++	zx_pp_wr(g, 0x18034, 0x80);
++	zx_pp_wr(g, 0x18020, 0x40);
++	zx_pp_wr(g, 0x18024, 0x40);
++	zx_pp_wr(g, 0x1803c, 0x00400040);
++	zx_pp_wr(g, 0x18050, (u32)g->rx_aux_phys);
++	zx_pp_wr(g, 0x18060, (u32)g->tx_ring_phys);
++
++	memset(g->rx_ring, 0, 0x100000);
++	memset(g->rx_aux, 0, 0x8000);
++	memset(g->tx_ring, 0, 0x8000);
++	memset(g->rxq_tail, 0, sizeof(g->rxq_tail));
++	g->tx_prod = 0;
++	g->tx_pending = 0;
++	g->offload_tx_pending = 0;
++	g->need_wake_lan = false;
++	g->tx_queue_stopped = false;
++	dsb(st);
++
++	zx_pp_wr(g, 0x10000, 1);
++
++	/* SW switch configuration */
++	zx_sw_wr(g, 0x14000, 0xffffffff);
++	zx_sw_wr(g, 0x14004, 0xffffffff);
++	zx_sw_wr(g, 0x14008, 0xffffffff);
++	zx_sw_wr(g, 0x14008, 0x7d);
++	zx_sw_wr(g, 0x14898, 0xfffffdff);
++	zx_sw_wr(g, 0x1489c, 0xffffffff);
++	zx_sw_wr(g, 0x148a0, 0x3fd);
++
++	for (i = 0; i < 9; i++)
++		zx_sw_wr(g, 0x140d0 + (u32)i * 4, 0);
++	for (i = 0; i < 9; i++) {
++		u32 base = 0x1411c + (u32)i * 0x10;
++
++		zx_sw_wr(g, base + 0, 0x55555555);
++		zx_sw_wr(g, base + 4, 0x55555555);
++		zx_sw_wr(g, base + 8, 0x55555515);
++		zx_sw_wr(g, base + 12, 0x10041545);
++	}
++	zx_sw_wr(g, 0x1477c, 0x55555555);
++	zx_sw_wr(g, 0x14780, 0x55555555);
++	zx_sw_wr(g, 0x14784, 0x55555515);
++	zx_sw_wr(g, 0x14788, 0x10041505);
++
++	zx_sw_wr(g, 0x1c004, 0x002003ff);
++	zx_sw_wr(g, 0x1c340, 0x3d5ff7ff);
++	zx_sw_wr(g, 0x1c344, 0x1e);
++	zx_sw_wr(g, 0x1c380, 0x31f);
++	zx_sw_wr(g, 0x1c63c, 0xaaaaaaaa);
++	zx_sw_wr(g, 0x1c1c0, 0xff);
++	zx_sw_wr(g, 0x1c1c4, 0x00055555);
++	zx_sw_wr(g, 0x1c188, 0x000bf874);
++	zx_sw_wr(g, 0x1c2c0, 0xfffffcfe);
++	zx_sw_wr(g, 0x1c300, 0xffffff);
++	zx_sw_wr(g, 0x1c304, 0xffffffff);
++	zx_sw_wr(g, 0x1c050, 0xffffffff);
++	zx_sw_wr(g, 0x1c014, 0x01000000);
++	zx_sw_wr(g, 0x1c01c, 0x00078001);
++	zx_sw_wr(g, 0x1c008, 0x00260000);
++	zx_sw_wr(g, 0x1c3c0, 0x31e);
++	zx_sw_wr(g, 0x1c3c4, 1);
++	zx_sw_wr(g, 0x1c3c8, 1);
++	zx_sw_wr(g, 0x1c3cc, 1);
++	zx_sw_wr(g, 0x1c3d0, 1);
++	zx_sw_wr(g, 0x1c3dc, 1);
++	zx_sw_wr(g, 0x1c3e0, 1);
++	zx_sw_wr(g, 0x1c3e4, 1);
++
++	zx_sw_wr(g, 0x4000, 0x3000000c);
++	zx_sw_wr(g, 0x4250, 0x30003000);
++	zx_sw_wr(g, 0x4254, 0x30003000);
++	for (i = 0; i < 7; i++)
++		zx_sw_wr(g, 0x4200 + (u32)i * 4, 0x01ff05ff);
++
++	zx_sw_wr(g, 0x18000, zx_sw_rd(g, 0x18000) | 0x21);
++	zx_sw_wr(g, 0x1800c, 0x0ee6b280);
++	zx_sw_wr(g, 0x2002c, zx_sw_rd(g, 0x2002c) & ~1u);
++	zx_sw_wr(g, 0x20030, 0x60);
++	zx_sw_wr(g, 0x20034, 1);
++	zx_sw_wr(g, 0x20038, 1);
++	zx_sw_wr(g, 0x2003c, 0);
++	zx_sw_wr(g, 0x20040, 0x800);
++	zx_sw_wr(g, 0x20044, 0x800);
++	zx_sw_wr(g, 0x20048, 0);
++	zx_sw_wr(g, 0x2004c, 0x80);
++	zx_sw_wr(g, 0x20060, 0x80);
++	zx_sw_wr(g, 0x20064, 0);
++	zx_sw_wr(g, 0x20068, 0);
++	zx_sw_wr(g, 0x2006c, 0xbb8);
++
++	/* SQ management RAM init */
++	for (bit = 0; bit < 10; bit++) {
++		bool en = (0x9e >> bit) & 1;
++
++		for (i = 0; i < 8; i++) {
++			int port = bit * 8 + i;
++			u32 v2, v0;
++
++			if (i == 0) {
++				v2 = en ? 0x80 : (bit >= 8 ? 0x80 : 0);
++				v0 = en ? 0xbb8 : (bit >= 8 ? 0x200 : 0);
++			} else {
++				v2 = en ? 0x80 : (bit >= 8 ? 0x80 : 0);
++				v0 = v2;
++			}
++			zx_sqmg_set_ram(g, port, 2, v2);
++			zx_sqmg_set_ram(g, port, 0, v0);
++		}
++	}
++
++	zx_sw_wr(g, 0x20078, 0x7f);
++	zx_sw_wr(g, 0xc000, 0x20000031);
++	zx_sw_wr(g, 0x4, 0xffffffff);
++	zx_sw_wr(g, 0x48, 0);
++	zx_sw_wr(g, 0x230, 0x800);
++	v = zx_sw_rd(g, 0x38034);
++	zx_sw_wr(g, 0x38034, (v & 0x3u) | 4u);
++	zx_sw_wr(g, 0x30020, 0);
++	zx_sw_wr(g, 0x30080, 0);
++	zx_sw_wr(g, 0x30084, 0);
++	zx_sw_wr(g, 0x30000, 0xffffffff);
++	zx_sw_wr(g, 0x30004, 0xffffffff);
++	zx_sw_wr(g, 0x30008, 0x7f);
++	zx_sw_wr(g, 0x283f0, 0);
++
++	/* Per-port SMAC init */
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		u32 off = 0x60 + (u32)i * 4;
++
++		zx_sw_wr(g, off, (zx_sw_rd(g, off) & 0xfc7fffff) | 0x800000);
++		zx_smac_reset(g, 1u << i);
++		zx_smac_init_port(g, i, 0x70e203);
++		zx_sw_wr(g, (u32)(i + 1) << 18,
++			 zx_sw_rd(g, (u32)(i + 1) << 18) & ~3u);
++		g->phy_last_status[i] = -1;
++	}
++
++	/* PHY setup */
++	{
++		u32 phy_val = 0x18;
++
++		if (g->topcrm) {
++			u32 x;
++
++			writel(1, g->topcrm);
++			x = readl(g->topcrm + 0x21c);
++			x = ((x >> 24) & 3);
++			if (x >= 1 && x <= 2)
++				phy_val = 0x1c;
++		}
++		for (i = 0; i < ZX_ETH_PORTS; i++) {
++			int phy = g->phy_addr[i];
++			int rv;
++
++			zx_mdio_write(g, phy, 0x10, 0xb640);
++			zx_mdio_write(g, phy, 0x11, phy_val);
++			zx_mdio_write(g, phy, 0x18, 5);
++			zx_mdio_read(g, phy, 0x19);
++			rv = zx_mdio_read(g, phy, 0);
++			if (rv >= 0)
++				zx_mdio_write(g, phy, 0,
++					      ((u32)rv & 0xe5ff) | 0x1200);
++		}
++	}
++}
++
++static int zx_pp_cla_wait_ready(struct zx_eth *g)
++{
++	int i;
++
++	for (i = 0; i < 1000; i++) {
++		if (readl(g->pp + 0x4338) & 1)
++			return 0;
++		udelay(1);
++	}
++	dev_warn(g->dev, "PP CLA command timeout (CMD=0x%08x)\n",
++		 readl(g->pp + 0x4334));
++	return -ETIMEDOUT;
++}
++
++static int zx_pp_cla_write_words(struct zx_eth *g, u32 opc, u32 idx,
++				 const u32 *data, int nwords)
++{
++	int i, ret;
++
++	ret = zx_pp_cla_wait_ready(g);
++	if (ret)
++		return ret;
++	writel((opc << 21) | idx, g->pp + 0x4334);
++	ret = zx_pp_cla_wait_ready(g);
++	if (ret)
++		return ret;
++	for (i = 0; i < nwords; i++)
++		writel(data[i], g->pp + 0x433c + 4 * i);
++	return zx_pp_cla_wait_ready(g);
++}
++
++static int zx_pp_opc_wait_ready(struct zx_eth *g, int sel)
++{
++	u32 off = sel ? 0x28018 : 0x20018;
++	int i;
++
++	for (i = 0; i < 1000; i++) {
++		if (readl(g->pp + off) & 1)
++			return 0;
++		udelay(1);
++	}
++	dev_warn(g->dev, "PP OPC[%d] command timeout\n", sel);
++	return -ETIMEDOUT;
++}
++
++static int zx_pp_opc_write_static(struct zx_eth *g, int sel, u32 w2, u32 w3,
++				  u32 w4, u32 w5, u32 w6)
++{
++	u32 base = sel ? 0x28000 : 0x20000;
++	int ret;
++
++	ret = zx_pp_opc_wait_ready(g, sel);
++	if (ret)
++		return ret;
++	writel((w3 & 0xfffff) | (w2 << 22), g->pp + base + 0x14);
++	writel(0, g->pp + base + 0x28);
++	writel(w6, g->pp + base + 0x24);
++	writel(w5, g->pp + base + 0x20);
++	writel(w4, g->pp + base + 0x1c);
++	return zx_pp_opc_wait_ready(g, sel);
++}
++
++static void zx_pp_write_onu_mac_hw(struct zx_eth *g, int idx, const u8 *mac)
++{
++	u32 hi = ((u32)mac[0] << 8) | mac[1];
++	u32 lo = ((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
++		 ((u32)mac[4] << 8) | mac[5];
++	u32 off = (u32)idx * 8;
++
++	if (idx <= 7) {
++		writel(lo, g->pp + off + 4);
++		writel((readl(g->pp + off + 8) & 0xffff0000) | hi,
++		       g->pp + off + 8);
++	} else {
++		writel(lo, g->pp + off + 0x460);
++		writel((readl(g->pp + off + 0x464) & 0xffff0000) | hi,
++		       g->pp + off + 0x464);
++	}
++	writel(lo, g->sw + off + 0x140);
++	writel((readl(g->sw + off + 0x144) & 0xffff0000) | hi,
++	       g->sw + off + 0x144);
++}
++
++static int zx_pp_program_cla_tables_static(struct zx_eth *g)
++{
++	static const u32 payload_a[18] = {
++		0x00002492, 0x80000000, 0x2100e0c0, 0x00000001,
++		0x00000000, 0x00000000, 0xf0000000, 0xfffff00f,
++		0xffffffff, 0x00000fff, 0x00000000, 0x00000000,
++		0x00000000, 0x00000000, 0x00000000, 0x00000000,
++		0x00000000, 0x00000000,
++	};
++	static const u32 payload_b[18] = {
++		0x0016a492, 0x80000000, 0x2100e0c0, 0x00002001,
++		0x00000000, 0x00000000, 0xf0000000, 0xfffff00f,
++		0xffffffff, 0xffffffff, 0x00000fff, 0x00000000,
++		0x00000000, 0x00000000, 0x00000000, 0x00000000,
++		0x00000000, 0x00000000,
++	};
++	static const u32 payload_c[18] = {
++		0xdb6db6db, 0x616b6db6, 0xe0c0a080, 0x61412100,
++		0xe1c1a181, 0x62422201, 0x00002002, 0xfffffff0,
++		0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
++		0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
++		0x00000fff, 0x00000000,
++	};
++	u32 zero18[18] = { 0 };
++	u32 i, base;
++	int j, ret;
++
++	for (i = 0; i < 0x400; i++) {
++		u32 opc, idx;
++
++		if (i <= 0xff) {
++			opc = 2; idx = i;
++		} else if (i <= 0x1ff) {
++			opc = 3; idx = i - 0x100;
++		} else if (i <= 0x27f) {
++			opc = 4; idx = i - 0x200;
++		} else if (i <= 0x2ff) {
++			opc = 5; idx = i - 0x280;
++		} else if (i <= 0x33f) {
++			opc = 20; idx = i - 0x300;
++		} else if (i <= 0x37f) {
++			opc = 21; idx = i - 0x340;
++		} else if (i <= 0x3bf) {
++			opc = 22; idx = i - 0x380;
++		} else {
++			opc = 23; idx = i - 0x3c0;
++		}
++		ret = zx_pp_cla_write_words(g, opc, idx, zero18, 18);
++		if (ret)
++			return ret;
++		ret = zx_pp_cla_write_words(g, 29, i, zero18, 1);
++		if (ret)
++			return ret;
++		ret = zx_pp_cla_write_words(g, 30, i, zero18, 1);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < 0x800; i++) {
++		ret = zx_pp_cla_write_words(g, 28, i, zero18, 2);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < 0x80; i++) {
++		ret = zx_pp_cla_write_words(g, 1, i, zero18, 18);
++		if (ret)
++			return ret;
++	}
++
++	for (base = 12; base <= 100; base += 8) {
++		for (j = 0; j < 4; j++) {
++			ret = zx_pp_cla_write_words(g, 1, base + j,
++						    payload_a, 18);
++			if (ret)
++				return ret;
++		}
++	}
++	ret = zx_pp_cla_write_words(g, 1, 0x58, payload_b, 18);
++	if (ret)
++		return ret;
++	ret = zx_pp_cla_write_words(g, 1, 0x59, payload_b, 18);
++	if (ret)
++		return ret;
++	ret = zx_pp_cla_write_words(g, 1, 0x62, payload_c, 18);
++	if (ret)
++		return ret;
++	ret = zx_pp_cla_write_words(g, 1, 0x63, payload_c, 18);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 0x10; i++) {
++		ret = zx_pp_cla_write_words(g, 0, i, zero18, 18);
++		if (ret)
++			return ret;
++	}
++
++	ret = zx_pp_opc_write_static(g, 0, 3, 0, 0x810000, 0, 0);
++	if (ret)
++		return ret;
++	return zx_pp_opc_write_static(g, 1, 0, 0, 0xf0000000, 0xff, 0);
++}
++
++static int zx_pp_offload_static_init(struct zx_eth *g)
++{
++	u8 zero_mac[6] = { 0 };
++	u32 old4048 = readl(g->pp + 0x4048);
++	u32 old4088 = readl(g->pp + 0x4088);
++	u32 w2, w19;
++	int i, ret;
++
++	for (i = 1; i < 16; i++)
++		zx_pp_write_onu_mac_hw(g, i, zero_mac);
++
++	for (i = 0; i < 8; i++) {
++		writel(0, g->pp + 0xc0 + 4 * i);
++		writel(0, g->pp + 0x280 + 4 * i);
++	}
++	for (i = 0; i < 8; i++) {
++		writel(0, g->pp + 0x440 + 4 * i);
++		writel(0, g->pp + 0x460 + 4 * i);
++	}
++
++	writel(0x7fff7fff, g->pp + 0x4488);
++	writel(0xe0000000, g->pp + 0x4134);
++	writel(0xe4e4, g->pp + 0x4058);
++	writel(0, g->pp + 0x40e4);
++	writel(3, g->pp + 0x4174);
++	writel(0, g->pp + 0x4178);
++	writel(0xf, g->pp + 0x41d8);
++	writel(0, g->pp + 0x405c);
++	writel(0x372d, g->pp + 0x408c);
++	writel(1, g->pp + 0x4094);
++	writel(0x372c, g->pp + 0x4098);
++
++	ret = zx_pp_program_cla_tables_static(g);
++	if (ret) {
++		writel(old4048, g->pp + 0x4048);
++		writel(old4088, g->pp + 0x4088);
++		writel(0x372d, g->pp + 0x408c);
++		writel(3, g->pp + 0x4174);
++		return ret;
++	}
++
++	/* zx_pp_sync_cla_mode_locked(): default (non-extra-index) mode */
++	w2 = (old4088 & 0x3f0) ? (old4088 & 0x3f0) : 0x70;
++	w19 = (old4088 & ~0x3ffu) | w2 | 5;
++	writel(0, g->pp + 0x405c);
++	writel(w19, g->pp + 0x4088);
++	writel(1, g->pp + 0x4094);
++	writel(3, g->pp + 0x4174);
++	writel(0x372d, g->pp + 0x408c);
++	writel(0x372c, g->pp + 0x4098);
++	writel(0x800, g->sw + 0x230);
++	return 0;
++}
++
++static int zx_eth_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np;
++	struct zx_eth *g;
++	struct resource res, *r;
++	u8 base_mac[6];
++	int ret, i;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++	if (!g)
++		return -ENOMEM;
++	g->dev = dev;
++	platform_set_drvdata(pdev, g);
++
++	INIT_DELAYED_WORK(&g->phy_work, zx_phy_poll_work);
++	timer_setup(&g->tx_timer, zx_tx_timer_fn, 0);
++	spin_lock_init(&g->tx_lock);
++	spin_lock_init(&g->bmu_lock);
++	mutex_init(&g->open_lock);
++
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pp");
++	if (!r)
++		return -EINVAL;
++	g->pp = devm_ioremap_resource(dev, r);
++	if (IS_ERR(g->pp))
++		return PTR_ERR(g->pp);
++
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sw");
++	if (!r)
++		return -EINVAL;
++	g->sw = devm_ioremap_resource(dev, r);
++	if (IS_ERR(g->sw))
++		return PTR_ERR(g->sw);
++
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mdio");
++	if (!r)
++		return -EINVAL;
++	g->mdio = devm_ioremap_resource(dev, r);
++	if (IS_ERR(g->mdio))
++		return PTR_ERR(g->mdio);
++
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "topcrm");
++	if (r)
++		g->topcrm = devm_ioremap(dev, r->start, resource_size(r));
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "efuse");
++	if (r)
++		g->efuse = devm_ioremap(dev, r->start, resource_size(r));
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pon");
++	if (r)
++		g->pon = devm_ioremap(dev, r->start, resource_size(r));
++
++	g->mdio_wclk = devm_clk_get_optional_enabled(dev, "mdio_wclk");
++	if (IS_ERR(g->mdio_wclk))
++		return dev_err_probe(dev, PTR_ERR(g->mdio_wclk),
++				     "failed to get mdio_wclk\n");
++	g->mdio_pclk = devm_clk_get_optional_enabled(dev, "mdio_pclk");
++	if (IS_ERR(g->mdio_pclk))
++		return dev_err_probe(dev, PTR_ERR(g->mdio_pclk),
++				     "failed to get mdio_pclk\n");
++
++	/* PP pool */
++	np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (!np)
++		return dev_err_probe(dev, -EINVAL, "missing pp pool memory-region\n");
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	g->pool_phys = res.start;
++	g->pool_size = resource_size(&res);
++	if (g->pool_size <= 0x18fffff)
++		return dev_err_probe(dev, -EINVAL, "pp pool too small\n");
++	g->pool_va = devm_memremap(dev, g->pool_phys, g->pool_size,
++				   MEMREMAP_WB);
++	if (IS_ERR(g->pool_va))
++		return PTR_ERR(g->pool_va);
++
++	/* PP rings */
++	np = of_parse_phandle(dev->of_node, "memory-region", 1);
++	if (!np)
++		return dev_err_probe(dev, -EINVAL, "missing pp rings memory-region\n");
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	g->rings_phys = res.start;
++	g->rings_size = resource_size(&res);
++	if (g->rings_size <= 0x11ffff)
++		return dev_err_probe(dev, -EINVAL, "pp rings too small\n");
++	g->rings_va = devm_memremap(dev, g->rings_phys, g->rings_size,
++				    MEMREMAP_WC);
++	if (IS_ERR(g->rings_va))
++		return PTR_ERR(g->rings_va);
++
++	g->rx_ring = g->rings_va;
++	g->rx_ring_phys = g->rings_phys;
++	g->rx_aux = (char *)g->rings_va + 0x100000;
++	g->rx_aux_phys = g->rings_phys + 0x100000;
++	g->tx_ring = (char *)g->rings_va + 0x108000;
++	g->tx_ring_phys = g->rings_phys + 0x108000;
++	g->tbl1 = (char *)g->rings_va + 0x110000;
++	g->tbl1_phys = g->rings_phys + 0x110000;
++	g->tbl2 = (char *)g->rings_va + 0x118000;
++	g->tbl2_phys = g->rings_phys + 0x118000;
++
++	g->irq = platform_get_irq(pdev, 0);
++	if (g->irq < 0)
++		return g->irq;
++
++	g->phy_addr[0] = 0xa;
++	g->phy_addr[1] = 0xb;
++	g->phy_addr[2] = 0xc;
++	g->phy_addr[3] = 0xd;
++	for (i = 0; i < ZX_ETH_PORTS; i++)
++		g->phy_last_status[i] = -1;
++
++	zx_hw_init(g);
++
++	/* Primary NAPI + IRQ (IDM optional IRQ intentionally unused) */
++	g->dummy = alloc_netdev_dummy(0);
++	if (!g->dummy)
++		return -ENOMEM;
++	netif_napi_add(g->dummy, &g->napi, zx_eth_poll);
++
++	ret = devm_request_irq(dev, g->irq, zx_eth_irq, 0,
++			       "zx279131-eth", g);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request irq %d\n", g->irq);
++
++	/* Base MAC */
++	if (of_get_mac_address(dev->of_node, base_mac) != 0) {
++		get_random_bytes(base_mac, 6);
++		base_mac[0] = (base_mac[0] & 0xfe) | 0x02;
++	}
++	zx_pp_write_mac(g, base_mac);
++
++	ret = zx_pp_offload_static_init(g);
++	if (ret)
++		return dev_err_probe(dev, ret, "PP CLA/offload static init failed\n");
++	dev_info(dev, "PP hardware flow offload initialized (CLA_CFG0=0x%08x OTH_IDX=0x%08x OUTSPACE=0x%08x)\n",
++		 readl(g->pp + 0x4048), readl(g->pp + 0x408c),
++		 readl(g->pp + 0x4174));
++
++	/* Create lan1..lan4 netdevs */
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		struct net_device *ndev;
++		struct zx_port_priv *priv;
++		u8 mac[6];
++
++		ndev = alloc_etherdev_mqs(sizeof(*priv), 1, 1);
++		if (!ndev) {
++			ret = -ENOMEM;
++			goto err_unreg;
++		}
++		SET_NETDEV_DEV(ndev, dev);
++		snprintf(ndev->name, IFNAMSIZ, "lan%d", i + 1);
++		priv = netdev_priv(ndev);
++		priv->g = g;
++		priv->netdev = ndev;
++		priv->port = i;
++		priv->speed = -1;
++		priv->link = 0xff;
++		ndev->netdev_ops = &zx_netdev_ops;
++		eth_zero_addr(mac);
++		ether_addr_copy(mac, base_mac);
++		mac[5] = base_mac[5] + i;
++		eth_hw_addr_set(ndev, mac);
++		netif_carrier_off(ndev);
++		ret = register_netdev(ndev);
++		if (ret) {
++			free_netdev(ndev);
++			goto err_unreg;
++		}
++		g->ports[i] = priv;
++	}
++
++	dev_info(dev,
++		 "ZX279131 PP/SW Ethernet registered (lan1..lan4, pool=%pa, bmu_en=%u)\n",
++		 &g->pool_phys, zx_pp_rd(g, 0x10000) & 1);
++	return 0;
++
++err_unreg:
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		if (g->ports[i]) {
++			unregister_netdev(g->ports[i]->netdev);
++			free_netdev(g->ports[i]->netdev);
++			g->ports[i] = NULL;
++		}
++	}
++	return ret;
++}
++
++static void zx_eth_remove(struct platform_device *pdev)
++{
++	struct zx_eth *g = platform_get_drvdata(pdev);
++	int i;
++
++	cancel_delayed_work_sync(&g->phy_work);
++	timer_delete_sync(&g->tx_timer);
++	for (i = 0; i < ZX_ETH_PORTS; i++) {
++		if (g->ports[i]) {
++			unregister_netdev(g->ports[i]->netdev);
++			free_netdev(g->ports[i]->netdev);
++			g->ports[i] = NULL;
++		}
++	}
++	if (g->dummy) {
++		netif_napi_del(&g->napi);
++		free_netdev(g->dummy);
++	}
++}
++
++static const struct of_device_id zx_eth_of_match[] = {
++	{ .compatible = "zte,zx279131-eth" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx_eth_of_match);
++
++static struct platform_driver zx_eth_driver = {
++	.probe	= zx_eth_probe,
++	.remove	= zx_eth_remove,
++	.driver	= {
++		.name		= "zx279131-eth",
++		.of_match_table	= zx_eth_of_match,
++	},
++};
++module_platform_driver(zx_eth_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279131 PP/SW internal GE Ethernet driver");
++MODULE_LICENSE("GPL");
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -27,3 +27,5 @@
+ npu-pon-y := zx279133-pon.o
+ 
+ obj-$(CONFIG_ZTE_ZX279131_PON) += zx279131-pon.o
++
++obj-y += zx279131-eth.o

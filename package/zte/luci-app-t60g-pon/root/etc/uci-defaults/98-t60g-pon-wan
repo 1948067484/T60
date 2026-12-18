@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Create a default PPPoE WAN interface on the PON netdev for T60G.
+# Credentials are left empty and can be filled in from LuCI.
+
+[ -f /etc/config/network ] || exit 0
+
+if ! uci -q get network.wan >/dev/null 2>&1; then
+	uci -q set network.wan='interface'
+	uci -q set network.wan.device='pon0'
+	uci -q set network.wan.proto='pppoe'
+	uci -q set network.wan.username=''
+	uci -q set network.wan.password=''
+	uci -q set network.wan.ipv6='auto'
+	uci -q set network.wan.keepalive='5 3'
+	uci -q commit network
+fi
+
+exit 0

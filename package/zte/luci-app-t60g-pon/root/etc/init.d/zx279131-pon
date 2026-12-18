@@ -1,0 +1,72 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Boot/init helper for the standalone ZX279131 (T60G) XG-PON driver.
+# Loads GN28L95 calibration before probing the BOSA and passes UCI credentials.
+# UCI layout follows the ZWRT PON UI (serial_number / registration_id / loid).
+
+START=19
+STOP=91
+
+CALIB_FLAG="/tmp/.t60g-pon-calib-ok"
+
+start() {
+	local enabled sn regid autopoll bosa auto_calibrate ko
+	local args
+
+	config_load pon
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = "1" ] || return 0
+	config_get sn main serial_number ''
+	config_get regid main registration_id ''
+	[ -n "$regid" ] || config_get regid main loid ''
+	config_get_bool autopoll main autopoll 1
+	config_get_bool bosa main bosa 1
+	config_get_bool auto_calibrate main auto_calibrate 1
+
+	[ -d /sys/kernel/debug ] && \
+		! grep -q ' /sys/kernel/debug ' /proc/mounts && \
+		mount -t debugfs none /sys/kernel/debug 2>/dev/null
+	modprobe i2c-dev 2>/dev/null
+	[ -e /dev/i2c-0 ] || mknod /dev/i2c-0 c 89 0 2>/dev/null
+
+	rm -f "$CALIB_FLAG"
+	if [ "$auto_calibrate" = "1" ] && [ -x /usr/sbin/gn28l95-cal ] && [ -d /etc/pon-calib ]; then
+		if /usr/sbin/gn28l95-cal loadbq /etc/pon-calib >/dev/null 2>&1; then
+			touch "$CALIB_FLAG"
+		else
+			logger -t zx279131-pon "gn28l95-cal loadbq failed"
+		fi
+	fi
+
+	[ -d /sys/module/zx279131_pon ] && return 0
+	ko="/lib/modules/$(uname -r)/zx279131-pon.ko"
+	if [ ! -f "$ko" ]; then
+		logger -t zx279131-pon "module not found: $ko"
+		return 1
+	fi
+
+	set -- autopoll="$autopoll"
+	[ -n "$sn" ] && set -- "$@" sn="$sn"
+	[ -n "$regid" ] && set -- "$@" regid="$regid"
+	insmod "$ko" "$@" || {
+		logger -t zx279131-pon "insmod failed"
+		return 1
+	}
+	return 0
+}
+
+stop() {
+	rm -f "$CALIB_FLAG"
+	[ -d /sys/module/zx279131_pon ] || return 0
+	rmmod zx279131_pon
+}
+
+reload() {
+	stop
+	sleep 1
+	start
+}
+
+boot() {
+	start
+}

@@ -1,0 +1,59 @@
+{
+	"luci-app-t60g-pon": {
+		"description": "ZTE T60G (ZX279131) XG-PON ZWRT-style link dashboard, optical telemetry, parameters and diagnostics",
+		"read": {
+			"cgi-io": [ "exec", "download" ],
+			"uci": [ "pon", "network" ],
+			"ubus": {
+				"file": [ "exec", "read", "stat" ],
+				"network.interface": [ "dump" ],
+				"uci": [ "get", "changes" ]
+			},
+			"file": {
+				"/usr/sbin/t60g-pon-mgr status-json": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr events-json": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr events": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-context": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr capture-omci-json": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr hw-regs": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr status": [ "exec" ],
+				"/tmp/t60g-pon-debug.tar.gz": [ "read", "stat" ],
+				"/tmp/t60g-pon-mtd-param.bin": [ "read", "stat" ],
+				"/tmp/t60g-pon-mtd-calib.bin": [ "read", "stat" ]
+			}
+		},
+		"write": {
+			"uci": [ "pon" ],
+			"ubus": {
+				"file": [ "exec", "write", "remove" ],
+				"uci": [ "set", "add", "delete", "apply", "confirm", "rollback", "rename", "order" ]
+			},
+			"file": {
+				"/tmp/.t60g-pon-bind.req": [ "write", "remove" ],
+				"/usr/sbin/t60g-pon-mgr apply": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr reinit": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr restart": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr reload": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr kick": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr register": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr stop": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr calibrate": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr sync-factory": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr backup-param": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr backup-calib": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr collect-debug": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-wan": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-wan *": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-iptv": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-iptv *": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-bridge": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr bind-bridge *": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr unbind-bridge": [ "exec" ],
+				"/usr/sbin/t60g-pon-mgr unbind-bridge *": [ "exec" ],
+				"/tmp/t60g-pon-debug.tar.gz": [ "remove" ],
+				"/tmp/t60g-pon-mtd-param.bin": [ "remove" ],
+				"/tmp/t60g-pon-mtd-calib.bin": [ "remove" ]
+			}
+		}
+	}
+}

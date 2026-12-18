@@ -25,7 +25,15 @@
 
 ## 当前状态
 
-### 2026-12-18 实测进展
+### 2026-12-19 实测进展（数据面上网跑通）
+
+- 在 12-18 控制面基础上把 OMCI 下发的 T-CONT/GEM 写入硬件；关键修复是 **OMCI 上行 `txgem` 必须等于 OLT 分配的 `onu-id`**，否则上行 OMCI 被 OLT 丢弃。设为当前 `onu-id=215` 后 OLT 立即下发 `Set 65530/0000 mask=1000`（LOID 认证通过），随后完成 MIB Reset → MIB Upload（125 条）→ Create/Set。
+- 定位并修复数据面 TX 描述符长度截断（`min_t(u32, len, 64) << 15` → `((len & 0x7fff) << 15) | 0x20002021u`）：修复前 PPPoE 握手（≤64B）能拨上号但 IP 流量全部超时；修复后 `pon0.2025`（VLAN 2025）+ `pppd` PPPoE 成功拿到公网地址/默认路由/DNS。
+- 实测验收：`ping 223.5.5.5` 2/2 成功（平均 44.2 ms），网关 7.5 ms；`nc 223.5.5.5 80` 收到 HTTP 响应头，DNS 解析正常；开启 `ip_forward` + `MASQUERADE` 后 LAN 网段可经 `br-lan -> ppp0` ping 公网，NAT 计数增长。
+- 当前为 initramfs 运行态，开机自动注册/拨号/LAN 上网的 UCI/LuCI 持久化尚未完成；VLAN 2025 为本次业务 VLAN。
+- 详细记录见 [`docs/T60G-2026-12-19-上网跑通.md`](docs/T60G-2026-12-19-上网跑通.md)。
+
+### 2026-12-18 实测进展（控制面）
 
 - 自研 `zx279131-pon` 驱动（new43）已在 Linux 7.3.7 实机运行，使用 SN + LOID 注册成功并稳定进入
   **O5（onu-id 213）**；OMCI 控制面已跑通真实硬件上行通路。
@@ -33,8 +41,7 @@
   MIB Upload（125 条）/ MIB Upload Next（seq 0–124）/ Create / Set / Get / Test / Get All Alarms 全流程，
   并进入约 5 分钟一次的周期巡检；实测 `rx=192 tx=192 mic_ok=192 mic_bad=0`。
 - 最新源码见 `src/pon/zx279131-pon.c`（new43）与 `src/omci1/`（m18），实测预编译模块见 `prebuilt/`。
-- **数据面尚未实现**：`pon0` 收发仍为 0 包，`ndo_start_xmit()` 还是占位实现；下一步需要补 GEM
-  上下行 DMA、把 OMCI 下发的 T-CONT/GEM/Bridge/VLAN 配置写入硬件，再接 WAN（DHCP/PPPoE）与路由/NAT。
+- **（截至 12-18）数据面尚未实现**：`pon0` 收发仍为 0 包；12-19 已补齐硬件 T-CONT/GEM 配置、数据面 DMA 与 TX 长度修复，并通过 VLAN 2025 + PPPoE + NAT 跑通上网（见上）。
 - 详细记录与脱敏说明见 [`docs/T60G-2026-12-18-OMCI进展.md`](docs/T60G-2026-12-18-OMCI进展.md)。
 - 注意：仓库中的 SN 尾段、LOID、默认 OMCI 密钥已脱敏为零，运行时通过模块参数或自己的 DT 传入。
 - 以下为早期骨架阶段的记录（部分状态已被上面的实测进展覆盖）：
@@ -68,13 +75,13 @@
 
 ## 未验证 / 已知风险
 
-1. 2026-12-18：7.3.7 实机已验证 O5、OMCI 收发、MIB Upload 与周期巡检；早期静态验证项已部分通过实测。
+1. 2026-12-18/19：7.3.7 实机已验证 O5、OMCI 收发、MIB Upload 与周期巡检，并进一步跑通数据面 VLAN 2025 + PPPoE + NAT 上网；但仅限 initramfs 运行态，尚未持久化。
 2. PON 中断号：原厂 DT 给 `SPI 23`，厂商 F7610U DT 给 `SPI 37`，两者矛盾（当前实测用 `SPI 23` 可工作）。
-3. **GEM 数据面 / VLAN / PPPoE 尚未实现**：当前只完成控制面，`pon0` 不能转发业务流量。
+3. **持久化未完成**：数据面、VLAN 2025、PPPoE、NAT 已在运行态验证，但重启即丢失；开机自动注册/拨号/LAN 上网与 LuCI/UCI 持久化仍待完成；VLAN 2025 依赖运营商业务配置。
 4. 4GE 的 RTL8372N SMI/PHY 地址仍未经上板扫描。
 5. 光模块 frontend 节点（GN28L95 @ `0x51` + GPIO 47/48/45）尚未按 131 写进 DTS；实验中用用户态工具控制激光。
 6. SN / LOID 已用于实测并通过 OLT 注册；仓库不保存真实值，使用时需替换为零的字段或运行期传参。
-7. `src/pon/zx279131-pon.c`（new43）是本轮实测源码，尚未回并到 `target/linux/zte/patches-7.3/440-net-zx279131-pon.patch`。
+7. `src/pon/zx279131-pon.c` 已回并到 `target/linux/zte/patches-7.3/440-net-zx279131-pon.patch`；原先单独携带 txp-direct / DDM 改动的后续补丁已合并进 440 并删除，避免重复应用。
 
 ## 构建
 
@@ -91,6 +98,7 @@ Run workflow。跑完自动出 initramfs FIT，可勾选直接发 Release。上�
 git clone https://github.com/1948067484/ZWRT.git
 cd ZWRT && git checkout 5093e54
 rm -rf target/linux/zte && cp -a /path/to/T60/target/linux/zte target/linux/
+mkdir -p package/zte && rm -rf package/zte/luci-app-t60g-pon && cp -a /path/to/T60/package/zte/luci-app-t60g-pon package/zte/
 cp /path/to/T60/configs/t60g.config .config
 ./scripts/feeds update -a && ./scripts/feeds install -a
 make defconfig && make -j$(nproc)
@@ -103,10 +111,11 @@ make defconfig && make -j$(nproc)
 target/linux/zte/         # 子目标、DTS、PON 补丁、image profile
 configs/t60g.config       # 已验证可 defconfig 的完整 .config
 scripts/apply_131_pon.py  # 把 131 的 PON 改动以幂等方式写回上游补丁/DTS
-docs/                     # 逆向笔记、调试记录、PON uapi 头、2026-12-18 OMCI 进展
-src/pon/                  # 最新实测 zx279131-pon 驱动源码（new43）
-src/omci1/                # 最新实测 OMCI 模块源码（m18，含 ME 规格表与 MIB 快照）
-prebuilt/                 # 本轮实测模块 .ko（对应 7.3.7 内核，仅参考）
+package/zte/luci-app-t60g-pon/  # T60G PON 的 LuCI/管理守护包
+docs/                     # 逆向笔记、调试记录、PON uapi 头、12-18 OMCI 与 12-19 上网跑通记录
+src/pon/                  # 最新实测 zx279131-pon 驱动源码（含数据面 T-CONT/GEM）
+src/omci1/                # 最新实测 OMCI 模块源码（cb 版：硬件落盘 + TX 长度修复，已脱敏）
+prebuilt/                 # 最新预编译模块 .ko（omci1.ko 为脱敏 cb 版；对应 7.3.7 内核，仅参考）
 ```
 
 ## 参考

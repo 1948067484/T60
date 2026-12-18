@@ -89,6 +89,10 @@ jobs:
           rm -rf ZWRT/target/linux/zte
           cp -a T60/target/linux/zte ZWRT/target/linux/
           cp T60/package/kernel/linux/modules/zte-zx279131.mk ZWRT/package/kernel/linux/modules/
+          mkdir -p ZWRT/package/zte
+          rm -rf ZWRT/package/zte/luci-app-t60g-pon
+          cp -a T60/package/zte/luci-app-t60g-pon ZWRT/package/zte/
+          test -f ZWRT/package/zte/luci-app-t60g-pon/Makefile
           cp T60/configs/t60g.config ZWRT/.config
           ls ZWRT/target/linux/zte/zx279131/
           test -f ZWRT/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279131-t60g.dts
@@ -266,8 +270,9 @@ jobs:
             - Actions Run：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             - 产物：initramfs FIT（RAM 启动，不写 NAND）、manifest、sha256sums
 
-            **仍未验证**：PON SerDes 寄存器布局、PON 中断号（SPI 23 vs 37）、
-            4GE RTL8372N 的 SMI/PHY 地址、BOSA frontend 节点。
+            **当前状态**：PON O5 / OMCI 控制面 / 数据面 / VLAN 2025 / PPPoE / NAT 已在 7.3.7 实机运行态跑通；
+            开机自动注册、拨号与 LuCI/UCI 持久化仍待完成。
+            **仍未验证**：4GE RTL8372N 的 SMI/PHY 地址、BOSA frontend 节点、长时间稳定性与 IPv6。
             刷机前保留原厂 mtd0 全片备份。
           files: out/*
           generate_release_notes: false

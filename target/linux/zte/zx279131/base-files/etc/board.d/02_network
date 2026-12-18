@@ -11,7 +11,16 @@
 . /lib/functions/uci-defaults.sh
 . /lib/functions/system.sh
 
-NPPT_DT="/proc/device-tree/soc/ethernet@19000000"
+# ZX279133 exposes NPPT at 0x19000000, ZX279131 at 0x18000000.
+NPPT_DT=""
+for _nppt in /proc/device-tree/soc/ethernet@19000000 \
+	     /proc/device-tree/soc/ethernet@18000000; do
+	if [ -d "$_nppt" ]; then
+		NPPT_DT="$_nppt"
+		break
+	fi
+done
+[ -n "$NPPT_DT" ] || NPPT_DT="/proc/device-tree/soc/ethernet@19000000"
 
 dt_node_enabled() {
 	local node="$1"
@@ -126,7 +135,10 @@ discover_direct_ports() {
 		fi
 	done
 
-	if [ -n "$nppt_name" ] && [ "$nppt_name" != "wan" ] && [ "$nppt_name" != "lan1" ]; then
+	# Only accept the NPPT label when the kernel really registered it; the
+	# ZX279131 boards carry no label and would otherwise add a phantom "eth0".
+	if [ -n "$nppt_name" ] && [ "$nppt_name" != "wan" ] && [ "$nppt_name" != "lan1" ] \
+	   && [ -e "/sys/class/net/$nppt_name" ]; then
 		ports="$(add_unique_port "$ports" "$nppt_name")"
 	fi
 
@@ -143,7 +155,13 @@ discover_direct_ports() {
 		done
 		ports="$ordered"
 	else
-		ports="lan1 lan2 lan3 eth0"
+		# No usable DT port description (T60G / F7010U / F7610U): enumerate
+		# the lan* netdevs the driver actually registered.
+		for _d in /sys/class/net/lan*; do
+			[ -e "$_d" ] || continue
+			ports="$(add_unique_port "$ports" "${_d##*/}")"
+		done
+		[ -n "$ports" ] || ports="lan1 lan2 lan3 lan4"
 	fi
 
 	printf '%s|%s' "$wan_port" "$ports"
