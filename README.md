@@ -25,6 +25,20 @@
 
 ## 当前状态
 
+### 2026-12-18 实测进展
+
+- 自研 `zx279131-pon` 驱动（new43）已在 Linux 7.3.7 实机运行，使用 SN + LOID 注册成功并稳定进入
+  **O5（onu-id 213）**；OMCI 控制面已跑通真实硬件上行通路。
+- `omci1`（m18）可接收 OLT 下行 OMCI、校验 MIC 并经 ZX279131 真实 PP/XMAC 通路回包；OLT 已完成
+  MIB Upload（125 条）/ MIB Upload Next（seq 0–124）/ Create / Set / Get / Test / Get All Alarms 全流程，
+  并进入约 5 分钟一次的周期巡检；实测 `rx=192 tx=192 mic_ok=192 mic_bad=0`。
+- 最新源码见 `src/pon/zx279131-pon.c`（new43）与 `src/omci1/`（m18），实测预编译模块见 `prebuilt/`。
+- **数据面尚未实现**：`pon0` 收发仍为 0 包，`ndo_start_xmit()` 还是占位实现；下一步需要补 GEM
+  上下行 DMA、把 OMCI 下发的 T-CONT/GEM/Bridge/VLAN 配置写入硬件，再接 WAN（DHCP/PPPoE）与路由/NAT。
+- 详细记录与脱敏说明见 [`docs/T60G-2026-12-18-OMCI进展.md`](docs/T60G-2026-12-18-OMCI进展.md)。
+- 注意：仓库中的 SN 尾段、LOID、默认 OMCI 密钥已脱敏为零，运行时通过模块参数或自己的 DT 传入。
+- 以下为早期骨架阶段的记录（部分状态已被上面的实测进展覆盖）：
+
 - `target/linux/zte/zx279131/`（target.mk、config-7.3、base-files）、`zx279131-t60g.dts`、
   `zx279131-t60g-diag.dts`、`zx279131-f7010u.dts`、`image/pon-onus.mk` 里的 `Device/zte_t60g`
   profile：**已有骨架**。
@@ -54,13 +68,13 @@
 
 ## 未验证 / 已知风险
 
-1. 新 131 驱动的 XMAC 寄存器偏移取自 133 同 IP 驱动 + 6.18.52 ko 反汇编，是否与 7.3.7 实机逐位一致未上板验证。
-2. PON 中断号：原厂 DT 给 `SPI 23`，厂商 F7610U DT 给 `SPI 37`，两者矛盾，未裁定（当前 DT 用 23）。
-3. v0.1 只做到 PLOAM 注册到 O5；OMCI（omci0）/ GEM 数据面 / VLAN / PPPoE 尚未实现（计划 v0.2）。
-4. 4GE 的 RTL8372N SMI/PHY 地址是猜的，从未上板扫描。
-5. 光模块 frontend 节点（GN28L95 @ `0x51` + GPIO 47/48/45）尚未按 131 写进 DTS。
-6. LOID / 宽带账号未提供，OLT 侧是否放行未知；原厂 `LoidState=0` 的解释仍悬空。
-7. SN/REG_ID 默认由 module param `sn=` / `regid=` 或 DT `zte,serial-number` / `zte,registration-id` 提供，板子实际值未确认。
+1. 2026-12-18：7.3.7 实机已验证 O5、OMCI 收发、MIB Upload 与周期巡检；早期静态验证项已部分通过实测。
+2. PON 中断号：原厂 DT 给 `SPI 23`，厂商 F7610U DT 给 `SPI 37`，两者矛盾（当前实测用 `SPI 23` 可工作）。
+3. **GEM 数据面 / VLAN / PPPoE 尚未实现**：当前只完成控制面，`pon0` 不能转发业务流量。
+4. 4GE 的 RTL8372N SMI/PHY 地址仍未经上板扫描。
+5. 光模块 frontend 节点（GN28L95 @ `0x51` + GPIO 47/48/45）尚未按 131 写进 DTS；实验中用用户态工具控制激光。
+6. SN / LOID 已用于实测并通过 OLT 注册；仓库不保存真实值，使用时需替换为零的字段或运行期传参。
+7. `src/pon/zx279131-pon.c`（new43）是本轮实测源码，尚未回并到 `target/linux/zte/patches-7.3/440-net-zx279131-pon.patch`。
 
 ## 构建
 
@@ -89,7 +103,10 @@ make defconfig && make -j$(nproc)
 target/linux/zte/         # 子目标、DTS、PON 补丁、image profile
 configs/t60g.config       # 已验证可 defconfig 的完整 .config
 scripts/apply_131_pon.py  # 把 131 的 PON 改动以幂等方式写回上游补丁/DTS
-docs/                     # 逆向笔记、调试记录、PON uapi 头
+docs/                     # 逆向笔记、调试记录、PON uapi 头、2026-12-18 OMCI 进展
+src/pon/                  # 最新实测 zx279131-pon 驱动源码（new43）
+src/omci1/                # 最新实测 OMCI 模块源码（m18，含 ME 规格表与 MIB 快照）
+prebuilt/                 # 本轮实测模块 .ko（对应 7.3.7 内核，仅参考）
 ```
 
 ## 参考
