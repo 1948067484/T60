@@ -116,6 +116,17 @@ jobs:
             t60g-dl-
             dl-
 
+      - name: Restore OpenWrt build and staging cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ZWRT/build_dir
+            ZWRT/staging_dir
+          key: t60g-tc-build-${{ github.run_id }}
+          restore-keys: |
+            t60g-tc-build-
+            t60g-build-
+
       - name: Configure T60G
         shell: bash
         run: |
