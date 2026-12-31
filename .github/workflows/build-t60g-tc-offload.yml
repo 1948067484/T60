@@ -1,0 +1,210 @@
+name: Build T60G TC Offload (ZWRT zx279131)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: "ZWRT 分支/commit（默认 zx279131-tc-offload-build）"
+        required: false
+        default: "zx279131-tc-offload-build"
+        type: string
+      extra_config:
+        description: "追加到 .config 的配置行（可留空）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t60g-tc-offload-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZWRT_REPO: https://github.com/1948067484/ZWRT.git
+  ZWRT_REF: ${{ github.event.inputs.zwrt_ref || 'zx279131-tc-offload-build' }}
+  CCACHE_DIR: /home/runner/.ccache
+  CCACHE_MAXSIZE: 4G
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout T60 repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout ZWRT zx279131 branch
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/zwrt"
+          cd "$RUNNER_TEMP/zwrt"
+          git init -q .
+          git remote add origin "$ZWRT_REPO"
+          for i in 1 2 3; do
+            git fetch -q --depth 1 origin "$ZWRT_REF" && break
+            echo "fetch 失败，重试 $i"; sleep 10
+          done
+          git checkout -q FETCH_HEAD
+          echo "ZWRT actual commit: $(git rev-parse HEAD)"
+          mv "$RUNNER_TEMP/zwrt" "$GITHUB_WORKSPACE/ZWRT"
+          mkdir -p "$GITHUB_WORKSPACE/ZWRT/dl"
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Environment check
+        run: |
+          df -h /
+          nproc
+          free -h
+          ccache --version | head -1 || true
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          PKGS=(
+            build-essential bison flex gettext texinfo libncurses-dev
+            unzip rsync bc scons python3 python3-pip python3-setuptools
+            python3-ply python3-pyelftools python3-docutils python3-dev
+            git subversion libssl-dev libelf-dev libltdl-dev libtool
+            autoconf automake pkg-config gawk gperf wget cpio patch
+            device-tree-compiler ccache ecj fastjar libglib2.0-dev
+            libgmp3-dev libmpc-dev libmpfr-dev zlib1g-dev libyaml-dev
+            swig xmlto help2man intltool squashfs-tools zstd lz4 xz-utils
+            file vim-common upx-ucl lrzsz genisoimage qemu-utils re2c
+            haveged antlr3 asciidoc ack dwarves clang lld llvm ninja-build cmake
+          )
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}" || {
+            for p in "${PKGS[@]}"; do
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" || echo "missing: $p"
+            done
+          }
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-t60g-tc-${{ github.run_id }}
+          restore-keys: |
+            ccache-t60g-tc-
+            ccache-t60g-
+            ccache-
+
+      - name: Restore downloaded source cache
+        uses: actions/cache@v4
+        with:
+          path: ZWRT/dl
+          key: t60g-tc-dl-${{ hashFiles('ZWRT/feeds.conf.default') }}
+          restore-keys: |
+            t60g-tc-dl-
+            t60g-dl-
+            dl-
+
+      - name: Configure T60G
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          {
+            echo "CONFIG_TARGET_zx279131=y"
+            echo "CONFIG_TARGET_zx279131_generic=y"
+            echo "CONFIG_TARGET_zx279131_generic_DEVICE_ruijie_t60g=y"
+            echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo "CONFIG_CCACHE=y"
+            if [ -n "${EXTRA}" ]; then
+              printf '%s\n' "${EXTRA}"
+            fi
+          } > .config
+          make defconfig
+          grep -E '^CONFIG_TARGET_(zx279131|zx279131_generic_DEVICE)|^CONFIG_CCACHE' .config
+          grep -q '^CONFIG_TARGET_zx279131_generic_DEVICE_ruijie_t60g=y' .config
+          grep -q '^CONFIG_CCACHE=y' .config
+          for pkg in kmod-zx279131-pon zx279131-pon-tools zx279131-tc-offload tc-full luci-app-zx279131-pon kmod-zx279131-omci1; do
+            grep -q "CONFIG_PACKAGE_${pkg}=y" .config || {
+              echo "ERROR: missing package ${pkg}"
+              grep -E "CONFIG_PACKAGE_${pkg}" .config || true
+              exit 1
+            }
+          done
+
+      - name: Download source packages
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          make download -j"$(nproc)" || make download -j1
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Show failed build logs
+        if: failure()
+        shell: bash
+        run: |
+          echo '===== build.log tail ====='
+          tail -100 "$GITHUB_WORKSPACE/build.log" || true
+          echo '===== failing logs ====='
+          cd "$GITHUB_WORKSPACE/ZWRT" || exit 0
+          find logs build_dir -type f \( -name 'log' -o -name '*.log' \) 2>/dev/null | head -200 | while read f; do
+            if grep -qiE 'error:|failed|malformed|hunk|patch.*fail' "$f"; then
+              echo "===== $f ====="
+              grep -iE -C2 'error:|failed|malformed|hunk|patch.*fail' "$f" | tail -60 || true
+            fi
+          done
+
+      - name: Upload build log and ccache stats
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t60g-tc-offload-build-log-${{ github.run_id }}
+          path: |
+            build.log
+            ZWRT/logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Collect firmware
+        if: success()
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ZWRT"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find bin/targets/zx279131 -maxdepth 3 -type f \
+            \( -name "*ruijie_t60g*sysupgrade.bin" -o -name "sha256sums" -o -name "*.manifest" -o -name "*.itb" \) \
+            -exec cp -v {} "$GITHUB_WORKSPACE/out/" \;
+          cp -v "$GITHUB_WORKSPACE/build.log" "$GITHUB_WORKSPACE/out/" || true
+          cd "$GITHUB_WORKSPACE/out"
+          find . -maxdepth 1 -type f ! -name 'sha256sums' -print0 | sort -z | xargs -0 sha256sum > sha256sums
+          ls -lh
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t60g-tc-offload-firmware-${{ github.run_id }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
