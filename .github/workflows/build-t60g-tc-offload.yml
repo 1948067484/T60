@@ -140,6 +140,7 @@ jobs:
             echo "CONFIG_TARGET_zx279131_generic_DEVICE_ruijie_t60g=y"
             echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
             echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo "CONFIG_DEVEL=y"
             echo "CONFIG_CCACHE=y"
             echo "CONFIG_CCACHE_DIR=\"/home/runner/.ccache\""
             if [ -n "${EXTRA}" ]; then
@@ -147,8 +148,9 @@ jobs:
             fi
           } > .config
           make defconfig
-          grep -E '^CONFIG_TARGET_(zx279131|zx279131_generic_DEVICE)|^CONFIG_CCACHE' .config
+          grep -E '^CONFIG_TARGET_(zx279131|zx279131_generic_DEVICE)|^CONFIG_(DEVEL|CCACHE)' .config
           grep -q '^CONFIG_TARGET_zx279131_generic_DEVICE_ruijie_t60g=y' .config
+          grep -q '^CONFIG_DEVEL=y' .config
           grep -q '^CONFIG_CCACHE=y' .config
           grep -q '^CONFIG_CCACHE_DIR="/home/runner/.ccache"$' .config
           for pkg in kmod-zx279131-pon zx279131-pon-tools zx279131-tc-offload tc-full luci-app-zx279131-pon kmod-zx279131-omci1; do
