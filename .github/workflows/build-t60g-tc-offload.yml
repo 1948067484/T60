@@ -27,6 +27,8 @@ env:
   CCACHE_DIR: /home/runner/.ccache
   CCACHE_MAXSIZE: 7G
   CCACHE_COMPILERCHECK: content
+  CCACHE_COMPRESS: "true"
+  CCACHE_SLOPPINESS: "time_macros"
 
 jobs:
   build:
@@ -97,10 +99,11 @@ jobs:
           }
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache_restore
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/.ccache
-          key: ccache-t60g-tc-${{ github.run_id }}
+          key: ccache-t60g-tc-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-t60g-tc-
             ccache-t60g-
@@ -127,12 +130,21 @@ jobs:
             t60g-tc-build-
             t60g-build-
 
+      - name: Restore feeds cache
+        id: feeds_cache
+        uses: actions/cache@v4
+        with:
+          path: ZWRT/feeds
+          key: t60g-tc-feeds-${{ hashFiles('ZWRT/feeds.conf.default') }}
+
       - name: Configure T60G
         shell: bash
         run: |
           set -e
           cd "$GITHUB_WORKSPACE/ZWRT"
-          ./scripts/feeds update -a
+          if [ "${{ steps.feeds_cache.outputs.cache-hit }}" != "true" ]; then
+            ./scripts/feeds update -a
+          fi
           ./scripts/feeds install -a
           {
             echo "CONFIG_TARGET_zx279131=y"
@@ -172,8 +184,10 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE/ZWRT"
           set -o pipefail
-          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          ccache -s 2>&1 | tee "$GITHUB_WORKSPACE/ccache-stats.txt"
+          rc=0
+          make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" || rc=$?
+          ccache -s 2>&1 | tee "$GITHUB_WORKSPACE/ccache-stats.txt" || true
+          exit "$rc"
 
       - name: Show failed build logs
         if: failure()
@@ -201,6 +215,13 @@ jobs:
             ZWRT/logs
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-t60g-tc-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Collect firmware
         if: success()
