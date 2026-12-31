@@ -25,7 +25,7 @@ env:
   ZWRT_REPO: https://github.com/1948067484/ZWRT.git
   ZWRT_REF: ${{ github.event.inputs.zwrt_ref || 'zx279131-tc-offload-build' }}
   CCACHE_DIR: /home/runner/.ccache
-  CCACHE_MAXSIZE: 4G
+  CCACHE_MAXSIZE: 7G
   CCACHE_COMPILERCHECK: content
 
 jobs:
