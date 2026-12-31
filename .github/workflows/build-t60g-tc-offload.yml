@@ -130,6 +130,7 @@ jobs:
             echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
             echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
             echo "CONFIG_CCACHE=y"
+            echo "CONFIG_CCACHE_DIR=\"/home/runner/.ccache\""
             if [ -n "${EXTRA}" ]; then
               printf '%s\n' "${EXTRA}"
             fi
@@ -138,6 +139,7 @@ jobs:
           grep -E '^CONFIG_TARGET_(zx279131|zx279131_generic_DEVICE)|^CONFIG_CCACHE' .config
           grep -q '^CONFIG_TARGET_zx279131_generic_DEVICE_ruijie_t60g=y' .config
           grep -q '^CONFIG_CCACHE=y' .config
+          grep -q '^CONFIG_CCACHE_DIR="/home/runner/.ccache"$' .config
           for pkg in kmod-zx279131-pon zx279131-pon-tools zx279131-tc-offload tc-full luci-app-zx279131-pon kmod-zx279131-omci1; do
             grep -q "CONFIG_PACKAGE_${pkg}=y" .config || {
               echo "ERROR: missing package ${pkg}"
@@ -158,6 +160,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/ZWRT"
           set -o pipefail
           make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ccache -s 2>&1 | tee "$GITHUB_WORKSPACE/ccache-stats.txt"
 
       - name: Show failed build logs
         if: failure()
@@ -181,6 +184,7 @@ jobs:
           name: t60g-tc-offload-build-log-${{ github.run_id }}
           path: |
             build.log
+            ccache-stats.txt
             ZWRT/logs
           if-no-files-found: ignore
           retention-days: 7
